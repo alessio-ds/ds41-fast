@@ -102,9 +102,67 @@ void test_border() {
     CHECK(border_of(same, 1050u, 1000u) == 10); // too little of both: what kind 1 can fill
 }
 
+// A machine with kernel 7.0 and driver 580 leaves 1 to 5 % of the pages unclear.
+void test_unclear() {
+    std::mt19937 rng(11);
+    struct Took { bool enough; size_t missing; long mixed; }; // layers with pages of both kinds
+    const auto run = [&](size_t kind1, size_t kind2, size_t unclear, size_t places, size_t draft) {
+        std::vector<uint8_t> kind(kind1, uint8_t{1});
+        kind.insert(kind.end(), kind2, uint8_t{2});
+        kind.insert(kind.end(), unclear, uint8_t{0});
+        std::shuffle(kind.begin(), kind.end(), rng);
+        LayerBytes wanted{};
+        for (size_t i = 0; i < places; ++i) wanted[i % kLayers] += P;
+        wanted[kDraft] = draft * P;
+        Piles  piles(kind, wanted);
+        Took   t{piles.enough(wanted), piles.missing(wanted), 0};
+        size_t not_its_kind = 0u;
+        for (int l = 0; l <= kDraft; ++l) {
+            unsigned seen = 0u;
+            for (size_t i = wanted[static_cast<size_t>(l)] / P; i-- > 0u;) {
+                const bool left = !piles.page[piles.kind_for(l)].empty();
+                uint32_t   page = 0u;
+                CHECK(piles.pick(l, page) && (kind[page] == piles.kind_for(l) || !left)); // nothing else while its kind is left
+                seen |= kind[page];
+                not_its_kind += kind[page] != piles.kind_for(l);
+            }
+            t.mixed += seen == 3u;
+        }
+        // The count is what happens. Only pages of the other kind that a layer took before their turn come on top.
+        CHECK(not_its_kind >= t.missing && (unclear < t.missing || not_its_kind == t.missing));
+        return t;
+    };
+    const auto all_right = [](const Took& t) { return t.enough && t.missing == 0u && t.mixed == 0; };
+    // Four nodes: 54,760 pages for about 37,000 places.
+    for (const size_t percent : {0u, 2u, 5u, 10u, 30u}) {
+        const size_t unclear = 54760u * percent / 100u, kind1 = (54760u - unclear) / 2u;
+        CHECK(all_right(run(kind1, 54760u - unclear - kind1, unclear, 36541u, 500u)));
+    }
+    for (const auto& r : {std::array<size_t, 3>{26705u, 25304u, 2751u}, {28001u, 25240u, 1426u}, {28218u, 25019u, 1604u}, {27842u, 26393u, 608u}})
+        CHECK(all_right(run(r[0], r[1], r[2], 36541u, 500u))); // as reported
+    // Unequal halves: the border moves. With hardly more pages than places one layer cannot have one kind.
+    CHECK(all_right(run(15260u, 8755u, 1585u, 3401u, 0u)) && all_right(run(15260u, 8755u, 1585u, 20480u, 0u)));
+    { const Took t = run(15260u, 8755u, 1585u, 24000u, 0u); CHECK(t.enough && t.missing == 245u && t.missing * 50u <= 24000u); } // 480 may be missing
+    CHECK(all_right(run(36000u, 300u, 2000u, 33000u, 0u))); // too few of one kind: all get the other
+    // Enough pages of both kinds together, but not of each where it is needed.
+    { const Took t = run(1999u, 2001u, 200u, 4000u, 0u); CHECK(!t.enough && t.missing == 99u); }
+    { const Took t = run(2100u, 2100u, 200u, 4000u, 200u); CHECK(!t.enough && t.missing == 100u); } // the draft model has one kind, too
+    { const Took t = run(2116u, 2100u, 200u, 4000u, 200u); CHECK(t.enough && t.missing == 84u); }   // 2 % of 4,200
+    { const Took t = run(2115u, 2100u, 200u, 4000u, 200u); CHECK(!t.enough && t.missing == 85u); }
+    // As many places as pages: 2 % may be unclear, as before.
+    CHECK(run(4900u, 4900u, 200u, 10000u, 0u).enough && !run(4899u, 4900u, 201u, 10000u, 0u).enough);
+    CHECK(!run(3500u, 3500u, 3000u, 10000u, 0u).enough && !run(3500u, 3500u, 3000u, 7200u, 0u).enough && run(3500u, 3500u, 3000u, 7000u, 0u).enough);
+    // Whatever was sorted before, with up to 2 % of all pages unclear, still is.
+    for (int i = 0; i < 300; ++i) {
+        const size_t pages = 1000u + rng() % 4000u, unclear = rng() % (pages / 50u + 1u), kind1 = rng() % (pages - unclear + 1u), draft = rng() % 200u;
+        CHECK(run(kind1, pages - unclear - kind1, unclear, rng() % (pages - draft + 1u), draft).enough);
+    }
+}
+
 } // namespace
 
 int main() {
+    test_unclear();
     test_switch();
     test_layers_of();
     test_piles();

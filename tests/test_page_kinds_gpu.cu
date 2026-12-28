@@ -103,6 +103,24 @@ static void where(const char* when) {
     }
     std::printf(" lists %llu\n", lists * static_cast<unsigned long long>(::sysconf(_SC_PAGESIZE)) >> 20);
 }
+// hold_free(), and how many MiB of pages stayed unclear. Only the log says that, so it goes through a file.
+static bool hold_free(uint64_t keep_free_mib, size_t& unclear_mib) {
+    std::FILE* const log = std::tmpfile();
+    const int        err = log != nullptr ? ::dup(2) : -1;
+    if (err >= 0) (void)::dup2(::fileno(log), 2);
+    const bool ok = pk::hold_free(keep_free_mib, 0);
+    if (err >= 0) { (void)::dup2(err, 2); (void)::close(err); }
+    unclear_mib = 0u;
+    char line[1024];
+    if (log != nullptr) for (std::rewind(log); std::fgets(line, sizeof line, log);) {
+        std::fputs(line, stderr);
+        size_t pages = 0u;
+        const char* const at = std::strstr(line, " of kind 2, ");
+        if (at != nullptr && std::sscanf(at, " of kind 2, %zu unknown", &pages) == 1) unclear_mib = pages * pk::kPageBytes >> 20;
+    }
+    if (log != nullptr) (void)std::fclose(log);
+    return ok;
+}
 // What went back is seen some seconds later.
 static bool sees(uint64_t mib) {
     uint64_t m = 0u;
@@ -207,7 +225,8 @@ int main() {
     std::printf("free memory after the refused slabs: %+lld MiB\n", static_cast<long long>(free_mib()) - static_cast<long long>(before));
     CHECK(free_mib() + 256u > before);
 
-    bool one_kind = false; // practically all of the free memory: then nothing can be compared
+    double halfway = 245.0; // GB/s, between one kind and both. Lower on a machine where one kind reads slower
+    bool   one_kind = false; // practically all of the free memory: then nothing can be compared
     const pk::Slab slab_p = pk::alloc(w.bytes, w.spans, later, kKeepMiB, 0);
     void* const    p      = slab_p.p;
     CHECK(p != nullptr || declined(slab_p));
@@ -217,6 +236,7 @@ int main() {
         const double a = set_speed(one), b = set_speed(two), mixed = set_speed(both(one, two));
         std::printf("random sets of 128 pages, GB/s: first ten layers %.1f, last ten layers %.1f, both %.1f, from cudaMalloc %.1f\n", a, b, mixed, plain_gb_s);
         one_kind = mixed > 248.0;
+        if (!one_kind) halfway = std::min(halfway, 0.5 * (std::min(a, b) + mixed));
         CHECK(one_kind || std::min(a, b) > 1.05 * mixed);
         go(pk::log_speed(p, w.bytes, 0, "weights"), "log_speed");
 
@@ -277,7 +297,8 @@ int main() {
         std::vector<size_t> size(whole_slabs, kSlab);
         size.push_back(all - whole_slabs * kSlab);
         where("before the expert slabs");
-        go(pk::hold_free(kKeepMiB, 0), "hold_free");
+        size_t unclear = 0u;
+        go(hold_free(kKeepMiB, unclear), "hold_free");
         const size_t held   = pk::held_mib();
         const bool   sorted = held != 0u;
         CHECK(sorted || pk::one_kind() || pk::hold_declined());
@@ -296,8 +317,9 @@ int main() {
         go(pk::give_back_rest(), "give_back_rest");
         std::printf("%zu expert slabs of %zu MiB, %d on sorted pages, %llu MiB were free, now %llu\n", slab.size(), all >> 20, pk::sorted_mallocs(),
                     static_cast<unsigned long long>(was), static_cast<unsigned long long>(free_mib()));
-        // What the pages of both kinds are enough for, without a rest of each and up to 2 % of unclear ones.
-        CHECK(sorted ? static_cast<size_t>(pk::sorted_mallocs()) + 3u >= held / (kSlab >> 20) : pk::sorted_mallocs() == 0);
+        // What the pages of both kinds are enough for, without a rest of each.
+        CHECK(unclear <= held);
+        CHECK(sorted ? static_cast<size_t>(pk::sorted_mallocs()) + 3u >= (held - unclear) / (kSlab >> 20) : pk::sorted_mallocs() == 0);
         for (size_t i = 0; i < slab.size(); ++i) check_bytes(slab[i], size[i], d_wrong);
         std::this_thread::sleep_for(std::chrono::seconds(10)); // the driver still cleans what went back
         where("with them");
@@ -308,7 +330,7 @@ int main() {
             const double v     = set_speed(pages_of(reinterpret_cast<const void*>(whole), 0u, kSlab / pk::kPageBytes - 1u));
             std::printf("%s%.1f", i == 0u ? "expert slabs, GB/s: " : i % 20u == 0u ? "\n  " : " ", v);
             tested += on_sorted[i];
-            fast += on_sorted[i] && v > 245.0;
+            fast += on_sorted[i] && v > halfway;
         }
         std::printf("\n%d of %d on sorted pages are fast\n", fast, tested);
         CHECK(!sorted || (tested > 0 && fast * 4 >= tested * 3)); // the free memory that was not held gets into some of them
@@ -345,11 +367,11 @@ int main() {
         for (int l = 0; l < 40; ++l) { // half of the pages from the weights, half from the experts
             const double v = set_speed(both(some(l, 0u, kHot), some(l, kHot, kExperts)));
             std::printf("%s%.1f", l == 0 ? "weights with the experts of each layer, GB/s: " : l % 20 == 0 ? "\n  " : " ", v);
-            mixed += v < 245.0;
+            mixed += v < halfway;
         }
         const double wrong = set_speed(both(some(0, 0u, kHot), some(39, kHot, kExperts)));
         std::printf("\n%d layers have both kinds, weights of the first with the experts of the last layer: %.1f GB/s\n", mixed, wrong);
-        CHECK(one_kind || (mixed <= 2 && wrong < 245.0)); // the one at the border, and other free memory may get into the first piece
+        CHECK(one_kind || (mixed <= 2 && wrong < halfway)); // the one at the border, and other free memory may get into the first piece
         pk::release(q);
         }
         CHECK(free_mib() + 512u > was);

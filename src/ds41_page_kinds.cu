@@ -161,9 +161,6 @@ size_t room(size_t later, uint64_t keep_free_mib) {
     return free_mib <= taken ? 0u : static_cast<size_t>(((free_mib - taken) << 20) / (kPageBytes + kHandleBytes));
 }
 
-constexpr const char* kUnclear = "more than 2 % of the pages are unclear";
-bool too_many_unclear(const page_sort::Report& r, size_t n) noexcept { return static_cast<size_t>(r.pages[0]) * 50u > n; }
-
 // Takes n pages with a handle each and finds their kinds. `later`: pages that the caller takes afterwards.
 std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t keep_free_mib, page_sort::Report& r) {
     need(n >= static_cast<size_t>(page_sort::kMinPages), "too few pages to sort", true);
@@ -179,7 +176,6 @@ std::vector<uint8_t> sorted_pages(Pages& mem, size_t n, size_t later, uint64_t k
     if (r.broken) mem.abandon(); // the GPU may still read
     need(mem.unmap(), "no way back");
     need(ok, r.why && *r.why ? r.why : "two kinds could not be shown", !r.call_failed);
-    need(!too_many_unclear(r, n), kUnclear, true);
     return kind;
 }
 
@@ -236,6 +232,7 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     page_sort::Report          r;
     const std::vector<uint8_t> kind = sorted_pages(*pool, n, rest, keep_free_mib, r);
     Piles                      piles(kind, wanted);
+    need(piles.enough(wanted), "too few pages of a known kind", true);
 
     std::vector<size_t>               at;
     std::array<unsigned, kLayers + 1> seen{};
@@ -251,10 +248,13 @@ void build(Pages& slab, const std::vector<int>& layer, const LayerBytes& later, 
     const size_t          other = take_blocks(slab, layer, *pool, piles, keep_free_mib, at);
     std::array<size_t, 3> keep{};
     for (int l = 0; l < kLayers; ++l) keep[piles.kind_for(l)] += later[static_cast<size_t>(l)];
-    size_t stock = 0u;
+    size_t stock = 0u, stay[3] = {};
+    for (size_t k = 1; k < 3u; ++k) {
+        stay[k] = keep[k] == 0u ? 0u : pages_for(keep[k]) + 8u; // a page on the border of two blobs may be of either
+        stay[0] += stay[k] - std::min(stay[k], piles.page[k].size()); // rather an unclear page than one of the other kind
+    }
     for (size_t k = 0; k < 3u; ++k) {
-        const size_t stay = keep[k] == 0u ? 0u : pages_for(keep[k]) + 8u; // a page on the border of two blobs may be of either
-        for (; piles.page[k].size() > stay; piles.page[k].pop_back()) need(pool->give_back(piles.page[k].back()), "no way back");
+        for (; piles.page[k].size() > stay[k]; piles.page[k].pop_back()) need(pool->give_back(piles.page[k].back()), "no way back");
         stock += piles.page[k].size();
     }
     if (blocks == 0u) take_cold(slab, layer, keep_free_mib, at);
@@ -364,12 +364,11 @@ bool hold_free(uint64_t keep_free_mib, int rank) noexcept {
     if (!s.held) return true;
     using sort_memory::State;
     const sort_memory::Result r = s.held->take(static_cast<size_t>(keep_free_mib) << 20, kSortMs);
-    const char* why = r.state == State::kSorted && too_many_unclear(r.sort, r.pages) ? kUnclear : r.why;
-    if (r.state == State::kSorted && *why) (void)s.held->end();
+    const char* why = r.why; // the sorting knows at least half of the pages or says no. The slots take the unclear ones last
     s.one_kind = r.state == State::kNotNeeded;
     s.declined = *why && r.state != State::kBroken && !r.call_failed;
     std::fprintf(stderr, "[ds41_memory] rank=%d expert slots: %zu MiB of pages %s%s\n", rank, r.pages * kPageBytes >> 20,
-                 r.state == State::kNotNeeded ? "are of one kind" : r.state == State::kSorted && !*why ? "sorted by kind" : "not sorted by kind: ", why);
+                 r.state == State::kNotNeeded ? "are of one kind" : r.state == State::kSorted ? "sorted by kind" : "not sorted by kind: ", why);
     return held_well(s);
 }
 

@@ -92,7 +92,7 @@ int main() {
     for (const size_t n : {size_t(54674), size_t(16384), size_t(8192), size_t(4096)}) for (const double noise : {0.16, 0.25, 0.30}) for (unsigned seed = 0; seed < 3; ++seed) {
         Memory m(n, seed == 2 ? 0.75 : 0.5, 0.1); m.cold = 1.1; m.noise = noise; m.gap = 1.2; m.rng.seed(77 + seed);
         const auto x = run(m, 8000);
-        REQUIRE(x.ok && x.right > 0.985 && x.known > 0.98); // the engine takes no answer with more than 2 % unclear
+        REQUIRE(x.ok && x.right > 0.985 && x.known > 0.98);
     }
     // Few pages of one kind, without that; and hardly more pages than references, with it.
     for (const double share : {0.12, 0.88}) {

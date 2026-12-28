@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+**Fixed**
+
+- **Sorted memory with kernel 7.0 and driver 580:** three of four Sparks threw the sorting away, because the kind of 2.6 to 5.0% of the memory pages stayed unclear and 2% was the limit. Now it counts whether enough pages of a known kind are there for the weights ([`DS41_PAGE_KINDS`](docs/tuning.md#ds41_page_kinds)). As on all sorted machines, 0.3 to 0.5&nbsp;GiB less stay free then on four Sparks. Sorting decides only where the weights lie, not what they are: on one Spark three test texts were the same as with v0.20.3.
+
 ## v0.20.3 — 2026-12-28
 
 All 30 answers matched those of v0.20.2 on one, two and four Sparks. Clients that send `reasoning_effort` in `chat_template_kwargs` can get other answers now (see Fixed). Unless a line says otherwise, speed is one chat over 30 prompts, with the GPU clock capped at 2,200&nbsp;MHz.

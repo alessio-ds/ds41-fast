@@ -115,6 +115,20 @@ struct Piles {
         for (int l = 0; l < kLayers; ++l) need[kind_for(l)] += wanted[static_cast<size_t>(l)];
         draft = page[1].size() * kPageBytes + need[2] >= page[2].size() * kPageBytes + need[1] ? 1u : 2u;
     }
+    // How many places get no page of their kind.
+    size_t missing(const LayerBytes& wanted) const noexcept {
+        size_t need[3] = {}, out = 0u;
+        for (int l = 0; l <= kDraft; ++l) need[kind_for(l)] += wanted[static_cast<size_t>(l)];
+        for (const size_t k : {size_t{1}, size_t{2}}) out += pages_for(need[k]) - std::min(pages_for(need[k]), page[k].size());
+        return out;
+    }
+    // Is that worth sorting? Yes if at most 2 % of the pages are unclear, or if at most 2 % of the places get no page of their
+    // kind. Some machines leave 5 % unclear, but have far more pages than places.
+    bool enough(const LayerBytes& wanted) const noexcept {
+        size_t places = 0u;
+        for (const size_t bytes : wanted) places += bytes;
+        return page[0].size() * 50u <= page[0].size() + page[1].size() + page[2].size() || missing(wanted) * 50u <= pages_for(places);
+    }
     size_t kind_for(int layer) const noexcept { return layer == kDraft ? draft : layer < border ? 1u : 2u; }
     // A page of the kind of this layer, else an unclear one, else the other kind. False: none is left.
     bool pick(int layer, uint32_t& out) noexcept {
