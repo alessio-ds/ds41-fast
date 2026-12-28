@@ -1460,6 +1460,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark
 	for s in scripts/cluster*.sh; do bash -n "$$s" || exit 1; done
 	python3 -B scripts/test_cluster_4x.py
 	python3 -B scripts/test_fleet_doctor.py
+	python3 -B scripts/test_ablit.py
 
 test-pack: $(BUILD)/test_pack
 	python3 -B pack/test_pack_roundtrip.py
