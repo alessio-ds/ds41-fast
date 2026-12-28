@@ -370,7 +370,9 @@ bool Ds41ModelWeights::build_lmhead_g16_from_bf16(std::string* err_out) {
 
     LmHeadG16View h;
     std::vector<int32_t> order;
-    if (ds41::draft_vocab::env_mode(world_size_) != ds41::draft_vocab::Mode::Off) {
+    namespace dg = ds41::dspark_g16;
+    if (ds41::draft_vocab::form_of(ds41::draft_vocab::env_mode(world_size_), world_size_, dg::env_enabled(world_size_),
+                                   dg::env_refine_from_bf16(world_size_)) == ds41::draft_vocab::Form::Plane) {
         order = ds41::draft_vocab::shard_order(head_vocab_offset_, head_w_.rows, h.draft_rows);
     }
     if (!order.empty()) {

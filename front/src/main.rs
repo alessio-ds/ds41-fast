@@ -40,6 +40,8 @@ const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REQ_BYTES: usize = 32 * 1024 * 1024;
 const EOS_TOKEN_ID: i32 = 1;
+/// The ids that the engine knows as `<think>` and `</think>` (`include/ds41_config.h`).
+const THINK_TOKEN_IDS: (i32, i32) = (128_821, 128_822);
 const VOCAB_SIZE: i32 = 129_280;
 const MAX_CACHE_SALT_BYTES: usize = 4096;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1625,12 +1627,24 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
     };
     let completion_limit = max_tok_clamped("max_completion_tokens", DEFAULT_MAX_TOKENS)?;
     let max_tokens = max_tok_clamped("max_tokens", completion_limit)?;
-    let reasoning_effort = match root.get("reasoning_effort").and_then(JsonVal::as_str) {
-        Some("none") => 0,
-        Some("minimal" | "low") => 50,
-        Some("medium" | "high" | "xhigh") => 75,
-        Some("max") => 100,
-        _ => integer("reasoning_effort", 75, 0, 100)?,
+    let effort = |fields: &JsonVal| match fields.get("reasoning_effort") {
+        Some(JsonVal::Num(n)) => n.parse::<i32>().ok().filter(|v| (0..=100).contains(v)),
+        Some(v) => match v.as_str()? {
+            "none" => Some(0),
+            "minimal" | "low" => Some(50),
+            "medium" | "high" | "xhigh" => Some(75),
+            "max" => Some(100),
+            _ => None,
+        },
+        None => None,
+    };
+    let reasoning_effort = match effort(root) {
+        Some(v) => v,
+        // The field itself wins. In `chat_template_kwargs` a value that is not known does not count.
+        None => {
+            let default = root.get("chat_template_kwargs").and_then(effort).unwrap_or(75);
+            integer("reasoning_effort", default, 0, 100)?
+        }
     };
     let reasoning_effort = if thinking_allowed(root) && !thinking_disabled(root) { reasoning_effort } else { 0 };
     Ok(ffi::Ds41ReqParams {
@@ -8833,6 +8847,24 @@ fn peer_closed(stream: &TcpStream) -> bool {
     stream.set_nonblocking(false).is_err() || closed
 }
 
+fn think_ids_match_engine(tokenizer: &tokenizer1214::BpeTokenizer1214) -> bool {
+    let (start, end) = THINK_TOKEN_IDS;
+    tokenizer.special_token_id(encoding1214::THINK_START) == Some(start)
+        && tokenizer.special_token_id(encoding1214::THINK_END) == Some(end)
+}
+
+/// DS41_PRE_THINK_CKPT looks for fixed ids. With others no chat gains from it, which changes no answer. A warning only if
+/// somebody asked for it; the default depends on the number of nodes, so the plain line does not say that it is on.
+fn pre_think_ckpt_line(set: Option<&str>, tokenizer: &tokenizer1214::BpeTokenizer1214) -> Option<String> {
+    let start = match set {
+        Some("1") => "WARNING: DS41_PRE_THINK_CKPT=1",
+        None | Some("") => "DS41_PRE_THINK_CKPT",
+        _ => return None,
+    };
+    (!think_ids_match_engine(tokenizer))
+        .then(|| format!("{start} cannot speed up chats here: <think> and </think> are not {THINK_TOKEN_IDS:?} in this tokenizer"))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cli = match parse_cli_args(&args) {
@@ -8946,6 +8978,9 @@ fn main() {
     if !tokenizer.eos_matches_engine() {
         eprintln!("ds41-serve: tokenizer EOS special token ID does not match engine EOS token ID ({EOS_TOKEN_ID})");
         std::process::exit(1);
+    }
+    if let Some(line) = pre_think_ckpt_line(std::env::var("DS41_PRE_THINK_CKPT").ok().as_deref(), &tokenizer) {
+        eprintln!("ds41-serve: {line}");
     }
     // The engine alone decides whether it drafts from text, so its default is the only one.
     let asked_for = std::env::var("DS41_EDIT_COPY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
@@ -11987,6 +12022,32 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let root = parse_json(&format!(r#"{{"reasoning_effort":"{val}"}}"#)).unwrap();
             let p = parse_chat_req_params(&root, 610).unwrap();
             assert_eq!((p.reasoning_effort, p.thinking_mode), (exp_effort, exp_think), "val={val}");
+        }
+
+        // The same values in chat_template_kwargs. The field at the top level wins, and an unknown value counts only there.
+        for (fields, exp_effort) in [
+            (r#""chat_template_kwargs":{"reasoning_effort":"none"}"#, 0),
+            (r#""chat_template_kwargs":{"reasoning_effort":"low"}"#, 50),
+            (r#""chat_template_kwargs":{"reasoning_effort":"max"}"#, 100),
+            (r#""chat_template_kwargs":{"reasoning_effort":30}"#, 30),
+            (r#""chat_template_kwargs":{"reasoning_effort":0}"#, 0),
+            (r#""reasoning_effort":null,"chat_template_kwargs":{"reasoning_effort":"max"}"#, 100),
+            (r#""reasoning_effort":"low","chat_template_kwargs":{"reasoning_effort":"max"}"#, 50),
+            (r#""reasoning_effort":"max","chat_template_kwargs":{"reasoning_effort":"none"}"#, 100),
+            (r#""reasoning_effort":20,"chat_template_kwargs":{"reasoning_effort":"max"}"#, 20),
+            (r#""enable_thinking":false,"chat_template_kwargs":{"reasoning_effort":"max"}"#, 0),
+            (r#""chat_template_kwargs":{"thinking":false,"reasoning_effort":"max"}"#, 0),
+            (r#""chat_template_kwargs":{"reasoning_effort":"huge"}"#, 75),
+            (r#""chat_template_kwargs":{"reasoning_effort":101}"#, 75),
+            (r#""chat_template_kwargs":{"reasoning_effort":null}"#, 75),
+            (r#""chat_template_kwargs":{}"#, 75),
+        ] {
+            let p = parse_chat_req_params(&parse_json(&format!("{{{fields}}}")).unwrap(), 612).unwrap();
+            assert_eq!((p.reasoning_effort, p.thinking_mode), (exp_effort, u8::from(exp_effort > 0)), "{fields}");
+        }
+        for value in [r#""huge""#, "101", "-1", "1.5", "true"] {
+            let body = format!(r#"{{"reasoning_effort":{value},"chat_template_kwargs":{{"reasoning_effort":"low"}}}}"#);
+            assert!(parse_chat_req_params(&parse_json(&body).unwrap(), 613).is_err(), "{value}");
         }
 
         // Every way to turn thinking off, and fields that look like one but leave it on
@@ -18004,5 +18065,33 @@ sys.stdout.buffer.write(out.tobytes())
         }
 
         let _ = std::fs::remove_file(&glp_path);
+    }
+
+    #[test]
+    fn the_think_ids_are_those_of_the_engine() {
+        let engine = include_str!("../../include/ds41_config.h");
+        let has = |name: &str, id: i32| {
+            engine.lines().any(|l| l.split_whitespace().collect::<Vec<_>>().join(" ").contains(&format!("{name} = {id};")))
+        };
+        assert!(has("kThinkStartTokenId", THINK_TOKEN_IDS.0) && has("kThinkEndTokenId", THINK_TOKEN_IDS.1));
+
+        // The built-in test vocabulary has other ids for both, a tokenizer.json with the right ones passes.
+        assert!(!think_ids_match_engine(&tokenizer1214::BpeTokenizer1214::builtin_fallback()));
+        let path = std::env::temp_dir().join(format!("ds41_think_ids_{}.json", std::process::id()));
+        for (end, want) in [(THINK_TOKEN_IDS.1, true), (THINK_TOKEN_IDS.1 + 1, false)] {
+            let json = format!(
+                r#"{{"added_tokens":[{{"id":{},"content":"<think>","special":true}},{{"id":{end},"content":"</think>","special":true}}],"model":{{"vocab":{{"a":5}},"merges":[]}}}}"#,
+                THINK_TOKEN_IDS.0
+            );
+            std::fs::write(&path, json).unwrap();
+            let tok = tokenizer1214::BpeTokenizer1214::from_hf_json(&path).unwrap();
+            assert_eq!(think_ids_match_engine(&tok), want, "</think> = {end}");
+            // Other ids: a warning for "1", a plain line for the default, nothing if it is switched off.
+            for (set, warns) in [(Some("1"), Some(true)), (None, Some(false)), (Some(""), Some(false)), (Some("0"), None), (Some("2"), None)] {
+                let line = pre_think_ckpt_line(set, &tok);
+                assert_eq!(line.as_ref().map(|l| l.starts_with("WARNING")), if want { None } else { warns }, "{set:?}, </think> = {end}");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

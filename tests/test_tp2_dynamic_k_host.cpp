@@ -1387,7 +1387,7 @@ void test_engine_wiring_contracts() {
     CHECK(after_probe("profiled_budget_step && conf_gate_on_step && engine->adaptive_k_enabled;"));
     CHECK(e12.find("int draft_row_limit = verify_limit;") < e12.find("target_ks = slot_k_caps;"));
     CHECK(after_probe("const int draft_room = draft_row_limit - total_verify_rows - root_rows;"));
-    CHECK(after_probe("cg_surv_probs, max_spec_k_cap, std::min(max_rows_cap, pcfg.max_rows), mean_ctx,"));
+    CHECK(after_probe("cg_surv_probs, std::max(max_spec_k_cap, longest_copy), std::min(max_rows_cap, pcfg.max_rows), mean_ctx,"));
 }
 
 } // namespace

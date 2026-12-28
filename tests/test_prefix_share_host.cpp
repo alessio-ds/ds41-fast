@@ -473,6 +473,9 @@ struct ds41_engine_t {
 };
 static bool flush_pending_async_checkpoint_locked(ds41_engine_t*) { return true; }
 static bool enforce_parked_limits_locked(ds41_engine_t*, int32_t) { return true; }
+static bool need_ckpt0_for_pre_think_locked(const ds41_engine_t*, const ActiveReq&) { return false; }
+static void maybe_append_pre_think_ckpt_locked(const ds41_engine_t*, int32_t, int32_t,
+                                               std::vector<ParkedSlotPrefixManager::CheckpointEntry>&) {}
 static void note_prefix_outcome_locked(ds41_engine_t*, ActiveReq&) {}
 static bool checkpoint_slot_lockstep_locked(ds41_engine_t* e, int32_t slot, int id, bool*) {
     e->slot_checkpoints[slot][id] = {e->tp4_runtime.pool.slot_seq_len(slot), id == 1};

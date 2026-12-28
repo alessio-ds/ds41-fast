@@ -750,13 +750,16 @@ inline bool continuation_chunks_in_class(int32_t rows, int32_t first, int32_t ch
 //   hit >  B, F between the two (only with DS41_PREFIX_CLASS_MIN_M above 1,025): refused.
 // Every row below hit must come from such chunks (Provenance::relaxed_end). Text prompts only: the
 // caller turns the rule off for prompts with images.
+// Checkpoint id for continuation-only pre-<think> checkpoint at P - 1 (see ds41_pre_think_ckpt.hpp).
+inline constexpr int32_t kCkptPreThink = 2;
+
 inline CkptGateResult micro_continuation_gate(int32_t ckpt_id, int32_t hit, int32_t prompt_len, int32_t chunk,
                                               const Provenance& prov, const DispatchThresholds& th) noexcept {
     CkptGateResult r;
     const int32_t c = long_lane_chunk(chunk);
     const int32_t rows = prompt_len - hit;
     if (c <= kBinvSmallMaxM || hit <= 0 || rows <= 0 || rows > kBinvSmallMaxM) return r;
-    if (ckpt_id != 0) { // the finish-end checkpoint holds decode-written rows
+    if (ckpt_id != 0 && ckpt_id != kCkptPreThink) { // the finish-end checkpoint holds decode-written rows
         r.verdict = CkptGate::kNotPromptEnd;
         return r;
     }

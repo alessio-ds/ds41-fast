@@ -283,10 +283,14 @@ __device__ __forceinline__ uint32_t abi_dev_atomic_or_sys_u32(uint32_t* addr, ui
 // 3. Mode A GPU D2D Promotion Descriptor (32 B Standard-Layout POD)
 // ============================================================================
 
+// `staging_slot` of a record that moves an expert which was resident already (DS41_TP1_ROTATE_SLOTS). All of its bytes are there
+// when the record is written, so its copy need not wait for the drive.
+inline constexpr int16_t kTp2PromotionOfResident = -2;
+
 struct alignas(8) Tp2PromotionRecord {
     uint32_t       layer;            // offset  0: MoE layer index [0..39]
     uint16_t       expert_id;        // offset  4: logical expert ID [0..383]
-    int16_t        staging_slot;     // offset  6: staging ring slot index (-1 if none)
+    int16_t        staging_slot;     // offset  6: staging ring slot index (-1 if none), or kTp2PromotionOfResident
     int32_t        resident_slot_id; // offset  8: destination resident slot index (-1 if not admitted)
     int32_t        victim_eid;       // offset 12: evicted logical expert ID (-1 if none)
     const uint8_t* src_staging_ptr;  // offset 16: HOST_NUMA staging source (9.000 MiB raw UE8M0)
@@ -361,7 +365,7 @@ struct alignas(kTp2DoorbellCacheLine) Tp2DoorbellAbi {
     uint32_t out_cold_served;    // offset 144: number of cold experts landed in latest cold request
     uint32_t out_probation_hits; // offset 148: probation hits in latest cold request
     uint32_t out_num_promotions; // offset 152: count of entries in out_promotions[]
-    uint32_t reserved_cl1;       // offset 156
+    uint32_t out_movers_behind;  // offset 156: DS41_TP1_ROTATE_BEHIND_MIB, not 0: no copy in front of the wait. Comes with early_promo_seq
     uint64_t out_promo_seq;      // offset 160: req_seq that produced out_promotions[]
     uint64_t w13_done_seq;       // offset 168: CPU completed Role-0 W13 (6.000 MiB) <= w13_done_seq
     uint64_t early_promo_seq;    // offset 176: req_seq whose out_promotions[] are complete before its W13 is published
@@ -442,6 +446,7 @@ static_assert(offsetof(Tp2DoorbellAbi, fault_code) == 140);
 static_assert(offsetof(Tp2DoorbellAbi, out_cold_served) == 144);
 static_assert(offsetof(Tp2DoorbellAbi, out_probation_hits) == 148);
 static_assert(offsetof(Tp2DoorbellAbi, out_num_promotions) == 152);
+static_assert(offsetof(Tp2DoorbellAbi, out_movers_behind) == 156);
 static_assert(offsetof(Tp2DoorbellAbi, out_promo_seq) == 160);
 static_assert(offsetof(Tp2DoorbellAbi, w13_done_seq) == 168);
 static_assert(offsetof(Tp2DoorbellAbi, early_promo_seq) == 176);

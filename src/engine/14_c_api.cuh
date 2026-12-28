@@ -129,6 +129,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         if (const char* cd = std::getenv("DS41_COPY_DRAFT")) {
             eng->copy_draft_enabled = (std::atoi(cd) != 0);
         }
+        eng->copy_draft_max_chats = ds41::edit_copy::chats_from_env("DS41_COPY_DRAFT_CHATS");
         if (const char* cdm = std::getenv("DS41_COPY_DRAFT_MIN_LEN")) {
             int parsed = std::atoi(cdm);
             if (parsed >= 1 && parsed <= ds41::runtime::kMaxSpecK) eng->copy_draft_min_len = parsed;
@@ -407,7 +408,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             }
             eng->dense_store.loaded();
 #if defined(DS41_CUDA_MALLOC_SLAB)
-            if (page_kinds.speeds() && eng->vmm_loader.slab_is_device() &&
+            if (page_kinds.weights() && eng->vmm_loader.slab_is_device() &&
                 !ds41::page_kinds::log_speed(eng->vmm_loader.slab_data(), eng->vmm_loader.payload_bytes(), static_cast<int>(cfg->rank), "weights")) {
                 eng->tp4_runtime.mark_teardown_quarantined(); // the GPU may still read the slab, nothing is given back
                 return DS41_ERR_INVALID_ARG;
@@ -1226,6 +1227,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                                      "DS41_SP_PREFILL=0, nor with both DS41_BATCH_INVARIANT_EXACT=0 and DS41_TC_DECODE_GEMV=0\n", cfg->rank);
                 return DS41_ERR_INVALID_ARG;
             }
+            eng->decode_scratch.filter_redraw.short_list = ds41::grammar::env_filter_short_list(static_cast<int>(cfg->world_size));
             if (cfg->rank == 0u && !eng->tp4_runtime.row_logits_ready()) {
                 std::fprintf(stderr, "[ds41_engine] requests with top_p, top_k or min_p and a temperature above 0 are refused: DS41_RING_DIRECT, "
                                      "DS41_RING_PREFILL_AG or DS41_SP_PREFILL is 0 on a Spark, or both DS41_BATCH_INVARIANT_EXACT and DS41_TC_DECODE_GEMV\n");
@@ -1300,6 +1302,22 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     const auto& st = eng->tp4_runtime.l20_ckpt_store();
                     std::fprintf(stderr, "[ds41_engine] rank=0 DS41_L20_CKPT=1 (step %d, %llu MiB per rank)\n", st.step(),
                                  static_cast<unsigned long long>(st.capacity() >> 20));
+                }
+                // Most follow-ups of a chat are short continuations: without them the capture would cost and not pay.
+                // A warning only if somebody asked for it, else one plain line.
+                if (!eng->prefix_micro_cont_enabled && ds41::pre_think_ckpt::enabled_from_env(static_cast<int>(cfg->world_size))) {
+                    if (const char* set = std::getenv("DS41_PRE_THINK_CKPT"); set && set[0]) {
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=%u WARNING: DS41_PRE_THINK_CKPT=1 is ignored: it needs DS41_PREFIX_MICRO_CONT=1 "
+                            "and what that needs\n", cfg->rank);
+                    } else if (cfg->rank == 0) {
+                        std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PRE_THINK_CKPT: off, because DS41_PREFIX_MICRO_CONT is off\n");
+                    }
+                    eng->tp4_runtime.set_pre_think_ckpt_enabled(false);
+                }
+                eng->pre_think_ckpt_enabled = eng->tp4_runtime.pre_think_ckpt_enabled();
+                if (cfg->rank == 0 && eng->pre_think_ckpt_enabled) {
+                    std::fprintf(stderr, "[ds41_engine] rank=0 DS41_PRE_THINK_CKPT=1 (continuation checkpoint at P-1, +12 KiB/even prompt)\n");
                 }
 
                 uint64_t pack_agree_h = 14695981039346656037ULL;
@@ -1528,6 +1546,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (const uint64_t l20_tag = eng->tp4_runtime.l20_ckpt_startup_tag(); l20_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &l20_tag, sizeof(l20_tag));
                 }
+                // DS41_PRE_THINK_CKPT: all ranks must capture and restore the P-1 carry delta identically.
+                if (const uint64_t pt_tag = eng->tp4_runtime.pre_think_ckpt_startup_tag(); pt_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &pt_tag, sizeof(pt_tag));
+                }
                 // DS41_TP2_PREFILL_SEED: both ranks must keep the same experts after a prefill.
                 if (const uint64_t seed_tag = eng->tp4_runtime.tp2_prefill_seed_startup_tag(); seed_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &seed_tag, sizeof(seed_tag));
@@ -1659,6 +1681,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 local_agree.binary_digest_u64 = ds41::lmhead_g16::fold_startup_agreement(
                     local_agree.binary_digest_u64, eng->tp4_runtime.lmhead_g16_enabled(),
                     eng->tp4_runtime.lm_head_caps().certified, eng->tp4_runtime.lmhead_g16_max_rows());
+                local_agree.binary_digest_u64 = ds41::draft_vocab::fold_startup_agreement(
+                    local_agree.binary_digest_u64, ds41::draft_vocab::env_mode(static_cast<int>(cfg->world_size)));
                 const uint64_t clt_startup_tag = eng->tp4_runtime.cublaslt_startup_tag();
                 local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64,
                     &clt_startup_tag, sizeof(clt_startup_tag));
@@ -1675,6 +1699,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     static_cast<int>(cfg->world_size), std::getenv("DS41_SHARD_ATTN_DECODER"), !slice_caps.dec_cqsp64,
                     ds41::attn_shard_load::dec_cqsp64_requested()) |
                     ds41::dense_one::startup_settings(static_cast<int>(cfg->world_size), eng->tp4_weights.dense_store() != nullptr) |
+                    ds41::draft_vocab::startup_settings(static_cast<int>(cfg->world_size), ds41::draft_vocab::env_mode(static_cast<int>(cfg->world_size))) |
+                    ds41::pre_think_ckpt::startup_settings(static_cast<int>(cfg->world_size), ds41::pre_think_ckpt::enabled_from_env(static_cast<int>(cfg->world_size))) |
                     ds41::grammar::startup_settings(eng->tp4_runtime.row_logits_ready());
                 local_agree.binary_digest_u64 = ds41::prefill_slice::fold_startup_digest(
                     local_agree.binary_digest_u64, slice_caps);
@@ -2905,12 +2931,16 @@ static ds41_status_t ds41_engine_submit_internal(
             bool snap_ok = false, hist_ok = false;
             if (park_match.found && static_cast<size_t>(park_match.slot_id) < engine->slot_checkpoints.size() &&
                 park_match.ckpt_id >= 0 && park_match.ckpt_id < ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) {
-                const auto& snap = engine->slot_checkpoints[static_cast<size_t>(park_match.slot_id)]
-                                                           [static_cast<size_t>(park_match.ckpt_id)];
-                snap_ok = ds41::prefix_resume::share_snapshot_eligible(
-                    snap.valid(), snap.resident_in_place, snap.seq_len, park_match.hit_len);
-                hist_ok = engine->slot_history[static_cast<size_t>(park_match.slot_id)].size() >=
-                          static_cast<size_t>(park_match.hit_len);
+                const int32_t store_id = ds41::pre_think_ckpt::storage_ckpt_id(park_match.ckpt_id);
+                if (store_id >= 0 && store_id < ds41::ParkedSlotPrefixManager::kMaxStoredCheckpoints) {
+                    const auto& snap = engine->slot_checkpoints[static_cast<size_t>(park_match.slot_id)]
+                                                               [static_cast<size_t>(store_id)];
+                    snap_ok = ds41::pre_think_ckpt::share_snapshot_eligible(
+                        snap.valid(), snap.resident_in_place, snap.seq_len, park_match.ckpt_id, park_match.hit_len,
+                        engine->pre_think_ckpt_enabled, snap.pre_think_valid_for(park_match.hit_len));
+                    hist_ok = engine->slot_history[static_cast<size_t>(park_match.slot_id)].size() >=
+                              static_cast<size_t>(park_match.hit_len);
+                }
             }
             share_plan = ds41::prefix_resume::share_plan_wanted(
                 resume_plan.found, park_match.found, !prefix_ok, engine->prefix_share_enabled, snap_ok, hist_ok);
@@ -3812,7 +3842,7 @@ static ds41_status_t ds41_engine_submit_internal(
             // request). adopt_parked_slot_lockstep_locked already dropped resident ones and any
             // beyond hit_len, so these hold exactly [0, seq_len) of untouched state.
             if (static_cast<size_t>(slot_id) < engine->slot_checkpoints.size()) {
-                for (int c = 0; c < 2 && c < ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot; ++c) {
+                for (int c = 0; c < 2 && c < ds41::ParkedSlotPrefixManager::kMaxStoredCheckpoints; ++c) {
                     const auto& ck = engine->slot_checkpoints[static_cast<size_t>(slot_id)][static_cast<size_t>(c)];
                     r.adopted_ckpt_len[c] = (ck.valid() && !ck.resident_in_place) ? ck.seq_len : 0;
                 }

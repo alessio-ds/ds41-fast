@@ -4,7 +4,7 @@
 
 There is no framework underneath. A custom C++/CUDA engine runs the model, the Sparks talk to each other over 200G RoCE, and a small Rust server speaks the OpenAI and Anthropic APIs. One or two Sparks keep the most used experts in RAM and read the others from the SSD.
 
-Version **v0.20.2** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
+Version **v0.20.3** · [Changelog](CHANGELOG.md) · [Quick start](#-quick-start) · [Docs](#-docs)
 
 ## 🧭 Pick your topology
 
@@ -48,7 +48,7 @@ Default settings, vision on, CUDA 13.5.79 build, GPU clock capped at 2,200&nbsp;
 | Cold prefill, 128K | **18,143** | 17,782 | 14,797 | 9,160 | 5,312 |
 | Cold prefill, 256K | 17,728 | **17,730** | 14,715 | 9,102 | 5,194 |
 
-One stream is [`speedbench`](https://github.com/knapcio/speedbench) quick, 30 prompts of six kinds. The other rows are [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash), and prefill is the length of the prompt divided by the time to the first token. The columns come from different releases, so compare them with care ([conditions](docs/benchmarks.md#where-the-numbers-are)). †v0.14.0.
+One stream is [`speedbench`](https://github.com/knapcio/speedbench) quick, 30 prompts of six kinds, with reasoning effort 75 ([`--effort high`](docs/benchmarks.md#speedbench-effort) from v0.20.3 on). The other rows are [`sparkDash`](https://github.com/MiaAI-Lab/sparkDash), and prefill is the length of the prompt divided by the time to the first token. The columns come from different releases, so compare them with care ([conditions](docs/benchmarks.md#where-the-numbers-are)). †v0.14.0.
 
 More: [benchmarks and methods](docs/benchmarks.md), and all results of each topology on its page.
 

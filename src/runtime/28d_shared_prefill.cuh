@@ -312,9 +312,9 @@ struct Ds41Tp4Runtime::ShareOps {
         std::vector<uint8_t*> ptr(bytes.size(), nullptr);
         for (size_t i = 0u; i < bytes.size(); ++i) {
             if (bytes[i] == 0u) continue;
-            const auto l = static_cast<size_t>(at[i].layer);
-            const uint64_t slot = rt.tp2_cache_dir_.layer(static_cast<uint32_t>(at[i].layer)).base_cap(); // without the loan
-            ptr[i] = rt.tp2_resident_cuda_ptrs_[l] + slot * stride + at[i].offset;
+            const auto l = static_cast<uint32_t>(at[i].layer);
+            const uint32_t slot = rt.tp2_cache_dir_.layer(l).base_cap(); // without the loan
+            ptr[i] = rt.tp2_pool_backing_.fixed_slot_address(l, slot) + at[i].offset;
         }
         const size_t each = bytes.size() / parts.size(); // append_bytes() adds the same number of entries for every part
         for (size_t s = 0u; s < parts.size(); ++s) parts[s]->take(ptr.data() + s * each);

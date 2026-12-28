@@ -1624,7 +1624,7 @@ struct ResidentSlotCheckpointMeta {
 
     static bool should_copy_prompt_ckpt0(int32_t prompt_sz, int32_t min_prefix_tokens) noexcept {
         // Skip expensive 45 MB copied ckpt 0 if prompt_sz < 512 (zero-copy ckpt 1 still parks!).
-        return prompt_sz >= std::max<int32_t>(512, min_prefix_tokens);
+        return prompt_sz >= std::max<int32_t>(ds41::kPromptCkptMinTokens, min_prefix_tokens);
     }
 
     void invalidate() noexcept {

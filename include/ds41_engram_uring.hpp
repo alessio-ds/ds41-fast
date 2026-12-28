@@ -703,8 +703,7 @@ public:
             std::memset(mem, 0, aligned_slab_sz);
             try {
                 slab_owner_ = std::shared_ptr<void>(mem, [](void* p) noexcept { std::free(p); });
-            } catch (...) {
-                std::free(mem);
+            } catch (...) { // shared_ptr has already called the deleter
                 close_locked();
                 return false;
             }
@@ -723,8 +722,7 @@ public:
             std::memset(pad_mem, 0, kPageBytes);
             try {
                 pad_scratch_owner_ = std::shared_ptr<void>(pad_mem, [](void* p) noexcept { std::free(p); });
-            } catch (...) {
-                std::free(pad_mem);
+            } catch (...) { // shared_ptr has already called the deleter
                 close_locked();
                 return false;
             }

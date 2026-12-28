@@ -143,10 +143,101 @@ bool pin_io_thread(int cpu_id, int sched_fifo_prio = 45) noexcept;
 // HOST_NUMA VMM / 64 KiB Aligned Slab Wrapper (CUDA VMM on GB10, posix on host)
 // ============================================================================
 
+// Checked CUDA VMM slab allocation/release state machine (used by Tp2HostNumaSlab and host tests).
+// On any unmap, release, or address-free failure, preserves unresolved state and marks quarantined
+// so callers never discard leaked handles or retry assuming memory was returned.
+struct VmmSlabState {
+    uint64_t dptr        = 0ULL;
+    size_t   alloc_bytes = 0u;
+    uint64_t handle      = 0ULL;
+    bool     mapped      = false;
+    bool     quarantined = false;
+};
+
+template <typename Ops>
+inline bool vmm_slab_alloc(VmmSlabState& st, size_t aligned, size_t gran, Ops&& ops) noexcept {
+    if (st.quarantined || st.dptr != 0ULL || st.handle != 0ULL) return false;
+    uint64_t dptr = 0ULL;
+    if (!ops.addr_res(&dptr, aligned, gran) || dptr == 0ULL) return false;
+    uint64_t handle = 0ULL;
+    if (!ops.create(&handle, aligned)) {
+        if (!ops.addr_free(dptr, aligned)) {
+            st.dptr        = dptr;
+            st.alloc_bytes = aligned;
+            st.quarantined = true;
+        }
+        return false;
+    }
+    if (!ops.map(dptr, aligned, handle)) {
+        const bool rel_ok = ops.release(handle);
+        const bool va_ok  = ops.addr_free(dptr, aligned);
+        if (!rel_ok || !va_ok) {
+            st.dptr        = va_ok ? 0ULL : dptr;
+            st.alloc_bytes = va_ok ? 0u : aligned;
+            st.handle      = rel_ok ? 0ULL : handle;
+            st.mapped      = false;
+            st.quarantined = true;
+        }
+        return false;
+    }
+    if (!ops.set_acc(dptr, aligned)) {
+        const bool unmap_ok = ops.unmap(dptr, aligned);
+        const bool rel_ok   = unmap_ok && ops.release(handle);
+        const bool va_ok    = unmap_ok && ops.addr_free(dptr, aligned);
+        if (!unmap_ok || !rel_ok || !va_ok) {
+            st.dptr        = va_ok ? 0ULL : dptr;
+            st.alloc_bytes = va_ok ? 0u : aligned;
+            st.handle      = rel_ok ? 0ULL : handle;
+            st.mapped      = !unmap_ok;
+            st.quarantined = true;
+        }
+        return false;
+    }
+    st.dptr        = dptr;
+    st.alloc_bytes = aligned;
+    st.handle      = handle;
+    st.mapped      = true;
+    st.quarantined = false;
+    return true;
+}
+
+template <typename Ops>
+inline bool vmm_slab_free(VmmSlabState& st, Ops&& ops) noexcept {
+    if (st.quarantined) return false;
+    if (st.dptr == 0ULL && st.handle == 0ULL) return true;
+    if (!ops.ready()) {
+        st.quarantined = true;
+        return false;
+    }
+    if (st.mapped) {
+        if (!ops.unmap(st.dptr, st.alloc_bytes)) {
+            st.quarantined = true;
+            return false;
+        }
+        st.mapped = false;
+    }
+    if (st.handle != 0ULL) {
+        if (!ops.release(st.handle)) {
+            st.quarantined = true;
+            return false;
+        }
+        st.handle = 0ULL;
+    }
+    if (st.dptr != 0ULL) {
+        if (!ops.addr_free(st.dptr, st.alloc_bytes)) {
+            st.quarantined = true;
+            return false;
+        }
+        st.dptr        = 0ULL;
+        st.alloc_bytes = 0u;
+    }
+    return true;
+}
+
 class Tp2HostNumaSlab {
 public:
     Tp2HostNumaSlab() = default;
-    ~Tp2HostNumaSlab() { free(); }
+    ~Tp2HostNumaSlab() { (void)free(); }
 
     Tp2HostNumaSlab(const Tp2HostNumaSlab&)            = delete;
     Tp2HostNumaSlab& operator=(const Tp2HostNumaSlab&) = delete;
@@ -155,10 +246,10 @@ public:
     Tp2HostNumaSlab& operator=(Tp2HostNumaSlab&& other) noexcept;
 
     bool alloc(size_t req_bytes, bool zero_init = true, bool for_uring_register = false) noexcept;
-    void free() noexcept;
+    bool free() noexcept;
 
     // Quarantines the slab (intentionally retains backing allocation on teardown) if
-    // IORING_UNREGISTER_BUFFERS returned -EBUSY so in-flight kernel DMA cannot cause UAF.
+    // IORING_UNREGISTER_BUFFERS returned -EBUSY or VMM cleanup failed, preventing UAF/double-free.
     void quarantine() noexcept { quarantined_ = true; }
     bool is_quarantined() const noexcept { return quarantined_; }
 
@@ -169,13 +260,14 @@ public:
     size_t      requested_bytes() const noexcept { return req_bytes_; }
     size_t      alloc_bytes() const noexcept { return alloc_bytes_; }
     bool        is_cuda_vmm() const noexcept { return is_cuda_vmm_; }
-    explicit operator bool() const noexcept { return ptr_ != nullptr && alloc_bytes_ > 0u; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr && alloc_bytes_ > 0u && !quarantined_; }
 
 private:
     void*    ptr_         = nullptr;
     size_t   req_bytes_   = 0u;
     size_t   alloc_bytes_ = 0u;
     uint64_t vmm_handle_  = 0ULL;
+    bool     vmm_mapped_  = false;
     bool     is_cuda_vmm_ = false;
     bool     quarantined_ = false;
 };
@@ -1752,9 +1844,12 @@ public:
     ) {
         shutdown();
         std::lock_guard<std::mutex> lk(io_mu_);
+        if (buffers_quarantined_.load(std::memory_order_acquire)) {
+            latch_fault_locked(NvmeFaultCode::RingSetupFailed);
+            return false;
+        }
         ring_faulted_.store(false, std::memory_order_release);
         last_fault_code_.store(static_cast<uint32_t>(NvmeFaultCode::None), std::memory_order_release);
-        buffers_quarantined_.store(false, std::memory_order_release);
 
         if (!backend) {
             latch_fault_locked(NvmeFaultCode::RingSetupFailed);
@@ -1789,6 +1884,9 @@ public:
         }
 
         if (!backend->init(cfg_.backend_cfg, bufs, data_fd)) {
+            if (backend->buffers_quarantined()) {
+                buffers_quarantined_.store(true, std::memory_order_release);
+            }
             if (owned_keepalive_fd >= 0) ::close(owned_keepalive_fd);
             latch_fault_locked(NvmeFaultCode::RingSetupFailed);
             return false;

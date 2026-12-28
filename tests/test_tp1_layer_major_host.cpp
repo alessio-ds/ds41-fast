@@ -894,6 +894,9 @@ public:
     int                   tp2_copy_slots_ = 0; // DS41_PREFILL_COPY_COLD
     std::vector<uint8_t*> tp2_copy_refs_;
     int                   copy_writes = 0;
+    bool                  pre_think_ckpt_enabled_ = false; // DS41_PRE_THINK_CKPT
+    static inline int     pre_think_rows = 0;
+    void arm_pre_think_capture(const int32_t*, const int32_t*, const int32_t*, int M, uint32_t, const ForwardOutput*) { pre_think_rows += M; }
 
 private:
     std::vector<std::pair<void*, size_t>> buffers_;
@@ -1607,6 +1610,8 @@ void test_two_tails() {
 void test_fallbacks() {
     const int total = 4 * kChunk;
     const Result off = run(0, total, 0);
+    const Result armed = run(0, total, 4, [](Runtime& r) { r.pre_think_ckpt_enabled_ = true; });
+    CHECK(armed.fallbacks == 0u && armed.kv == off.kv && Runtime::pre_think_rows == total); // once for the whole group
     static const int      profile = 0;
     static const uint32_t cuts    = 0;
     const std::pair<const char*, std::function<void(Runtime&)>> cases[] = {

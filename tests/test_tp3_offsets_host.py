@@ -43,6 +43,7 @@ ALLOWED = (
     (r"2[4-9]b?_\w+\.cuh", r"[\w.]+_sp(_q)?_stride", SP),
     (r"2[4-9]b?_\w+\.cuh", r"(\w+_)?q_bytes(_p15k)?|(kv|qkv|moe)_q(_[ab])?", SP),
     (r"24_engram_kv_write\.cuh", r"(any_plan\.)?(pairs_stride|q_bytes)", SP),
+    (r"24_engram_kv_write\.cuh", r"ds41::pre_think_ckpt::kAllGatherFloatsPerRank", "all-gather slots of one row: every rank sends the same constant size"),
     (r"29_decode_forward\.cuh", r"new_stride|stride", SP),
     (r"35b_l20_ckpt\.cuh", r"l20::kWindowBytes|qb|cfg_\.max_batch_tokens/", SP),
     (r"06_cluster_mesh\.cuh", r"quarter_bytes", SP),

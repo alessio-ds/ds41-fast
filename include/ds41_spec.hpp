@@ -2884,10 +2884,12 @@ struct ParkedShareLink {
 class ParkedSlotPrefixManager {
 public:
     static constexpr int32_t kDefaultMinPrefixTokens = 256;
-    static constexpr int32_t kMaxCheckpointsPerSlot  = 2;
+    static constexpr int32_t kMaxStoredCheckpoints   = 2; // backing host snapshots: 0 = prompt-end, 1 = finish-end
+    static constexpr int32_t kCkptPreThink           = 2; // continuation-only pre-<think> checkpoint (P - 1), backed by ckpt 0
+    static constexpr int32_t kMaxCheckpointsPerSlot  = 3;
 
     struct CheckpointEntry {
-        int32_t ckpt_id = -1; // 0 = prompt-end, 1 = finish-end
+        int32_t ckpt_id = -1; // 0 = prompt-end, 1 = finish-end, 2 = pre-<think> prompt-end (P - 1)
         int32_t seq_len = 0;  // exact number of tokens covered [0..seq_len)
     };
 

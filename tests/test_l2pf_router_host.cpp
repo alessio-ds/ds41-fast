@@ -97,12 +97,12 @@ static bool test_pass20b_env_and_spans() {
             std::fprintf(stderr, "FAIL: unexpected default CTAS/PACE_NS\n");
             return false;
         }
-        // Two nodes have their own budget, which the 48 us limit must not trim. One, three and four keep the one above.
+        // Two and four nodes have their own budget, which the 48 us limit must not trim. One and three keep the one above.
         for (int nodes = 1; nodes <= 4; ++nodes) {
-            const bool two = ds41::tp::tp_feature_policy(nodes).long_core_l2pf;
-            const size_t cap = env_attn_l2pf_cap_bytes(two);
-            if (two != (nodes == 2) || cap != (two ? 12ULL : 2ULL) * 1024ULL * 1024ULL || env_attn_l2pf_ctas(two) != (two ? 4 : 1) ||
-                !env_attn_l2pf_late_join() || clamp_attn_l2pf_cap_bytes(cap, env_attn_l2pf_ctas(two), 128u) != cap) {
+            const bool big = ds41::tp::tp_feature_policy(nodes).long_core_l2pf;
+            const size_t cap = env_attn_l2pf_cap_bytes(big);
+            if (big != (nodes == 2 || nodes == 4) || cap != (big ? 12ULL : 2ULL) * 1024ULL * 1024ULL || env_attn_l2pf_ctas(big) != (big ? 4 : 1) ||
+                !env_attn_l2pf_late_join() || clamp_attn_l2pf_cap_bytes(cap, env_attn_l2pf_ctas(big), 128u) != cap) {
                 std::fprintf(stderr, "FAIL: unexpected default budget with %d nodes\n", nodes);
                 return false;
             }

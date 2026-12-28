@@ -327,6 +327,11 @@ bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
         }
         ds41::tp2::cpu_relax();
     }
+    if (!tp2_proxy_.residents_in_place()) {
+        poison_nvme_offload();
+        if (err_out) *err_out = "NVMe offload: an expert is not in its slot (DS41_TP1_ROTATE_SLOTS)";
+        return false;
+    }
     return true;
 }
 
@@ -470,7 +475,8 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
                     tp2_gpu_fault_dev_, M, H, I_rank, sm_count_, cold_stream, 200000000u, comm_.ring_fault_dev,
                     d_tp2_cold_eids_, d_tp2_cold_active_ptrs_,
                     {d_tp2_promo_barrier_, static_cast<uint32_t>(layer_id), static_cast<size_t>(tp2_pool_backing_.slot_bytes),
-                     early_promote ? promo_cfg.grid_ctas : 0, d_tp2_promo_orders_, hold && !last_layer && tp2_promo_in_wait_ > 1}),
+                     early_promote ? promo_cfg.grid_ctas : 0, d_tp2_promo_orders_, hold && !last_layer && tp2_promo_in_wait_ > 1,
+                     tp2_drive_cells_ && tp2_drive_cells_.may_swap()}),
                     "tp2 decode_phase_b_cold_pipelined", err_out)) {
                 return false;
             }

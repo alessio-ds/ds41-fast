@@ -222,6 +222,8 @@ Three NVIDIA DGX Sparks in a switchless 200G RoCE ring, default settings, CUDA&n
 
 ### `speedbench` and `sparkDash` (`v0.20.0`)
 
+All published `speedbench` tables ran with reasoning effort 75: from v0.20.3 on, use `--effort high` to repeat them ([why](benchmarks.md#speedbench-effort)).
+
 | `speedbench` quick, one stream | Decode |
 | :--- | ---: |
 | **All (geomean)** | **86.8&nbsp;tok/s** |

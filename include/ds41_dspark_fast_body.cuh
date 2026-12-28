@@ -810,7 +810,9 @@ __global__ void pack_draft5_kernel(const int8_t* raw, p37d::Draft5Tile* dst, uns
 
 // Pack the already quantized bytes once. Do not publish a view until the
 // upload is complete, including for runtimes using a nonblocking stream.
-inline cudaError_t prepare_packed7(DsparkHostState& state, const int8_t* raw,
+// State: DsparkHostState, or draft_vocab::PackedTables for the rows of a smaller vocabulary.
+template <class State>
+inline cudaError_t prepare_packed7(State& state, const int8_t* raw,
                                    const float* scale, int n, int k,
                                    const bool want_draft5 = p37d::env_dspark_head_packed5()) {
     if (state.packed7.tiles || !raw || !scale || (uintptr_t(raw) & 15u) ||
@@ -3403,7 +3405,7 @@ inline void launch_dspark_asym_lse_final_pack_p17f(
     const float* d_temps = nullptr,
     int j = 0,
     int k_race_local = 0,
-    const RowMap* map = nullptr // up to three nodes, without the race
+    const RowMap* map = nullptr // without the race
 ) {
     if (map != nullptr) {
         const auto launch = [&](auto k) {
@@ -3413,7 +3415,8 @@ inline void launch_dspark_asym_lse_final_pack_p17f(
         };
         if (k_local >= 12) launch(std::integral_constant<int, 12>{});
         else if (k_local == 4) launch(std::integral_constant<int, 4>{});
-        else launch(std::integral_constant<int, 2>{});
+        else if (k_local == 2) launch(std::integral_constant<int, 2>{});
+        else launch(std::integral_constant<int, 1>{}); // nodes 2 and 3 of four
         return;
     }
     const bool use_hyb = (k_race_local > 0 && d_seeds != nullptr && d_seq_pos_base != nullptr && d_temps != nullptr);

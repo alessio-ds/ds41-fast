@@ -166,7 +166,7 @@ bool Ds41Tp4Runtime::init_dense_one_copy(std::string* err_out) {
         std::fprintf(stderr, "[ds41_memory] rank=%d packed weights: %zu MiB of sorted pages for %llu MiB\n", weights_->rank(),
                      d.gpu.blobs.sorted() >> 20, static_cast<unsigned long long>(stats.z2b_bytes_total >> 20));
     }
-    if (ds41::page_kinds::switch_from_env(weights_->world_size()).speeds() && !ds41::page_kinds::log_speed(d.gpu.blobs.four_layers(), weights_->rank(), "packed weights")) {
+    if (ds41::page_kinds::switch_from_env(weights_->world_size()).weights() && !ds41::page_kinds::log_speed(d.gpu.blobs.four_layers(), weights_->rank(), "packed weights")) {
         return stuck("the GPU does not answer");
     }
     if (!packer->right(some, stats.disabled_by_error)) {

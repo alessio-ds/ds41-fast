@@ -33,6 +33,23 @@ inline uint64_t ckpt_host_budget_from_env() noexcept {
     return static_cast<uint64_t>(v) << 20;
 }
 
+namespace detail {
+template <class Snap>
+inline auto pre_think_host_bytes_impl(const Snap& s, int) noexcept -> decltype(s.pre_think.host_bytes()) {
+    return s.pre_think.host_bytes();
+}
+template <class Snap>
+inline uint64_t pre_think_host_bytes_impl(const Snap&, ...) noexcept {
+    return 0u;
+}
+template <class Snap>
+inline auto release_pre_think_buffers_impl(Snap& s, int) -> decltype(s.pre_think.release_buffers(), void()) {
+    s.pre_think.release_buffers();
+}
+template <class Snap>
+inline void release_pre_think_buffers_impl(Snap&, ...) noexcept {}
+} // namespace detail
+
 // Host bytes a checkpoint snapshot keeps allocated (vector capacities, valid or not).
 template <class Snap>
 inline uint64_t snapshot_host_bytes(const Snap& s) noexcept {
@@ -41,7 +58,8 @@ inline uint64_t snapshot_host_bytes(const Snap& s) noexcept {
            static_cast<uint64_t>(s.carry_cscore.capacity()) * 4u +
            static_cast<uint64_t>(s.taps_bf16.capacity()) * 2u +
            static_cast<uint64_t>(s.last_hidden_bf16.capacity()) * 2u +
-           static_cast<uint64_t>(s.dspark_win_kv_bf16.capacity()) * 2u;
+           static_cast<uint64_t>(s.dspark_win_kv_bf16.capacity()) * 2u +
+           detail::pre_think_host_bytes_impl(s, 0);
 }
 
 template <class V>
@@ -55,6 +73,7 @@ inline void release_snapshot_buffers(Snap& s) {
     free_vector(s.taps_bf16);
     free_vector(s.last_hidden_bf16);
     free_vector(s.dspark_win_kv_bf16);
+    detail::release_pre_think_buffers_impl(s, 0);
 }
 
 // Evict until `over()` is false or no victim is left. `pick(keep)` returns the next victim

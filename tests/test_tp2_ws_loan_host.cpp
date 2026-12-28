@@ -175,15 +175,17 @@ void test_arena() {
 
 // What every slot of a rank really holds. A move copies it.
 struct Rank {
+    uint32_t          writable; // the first slots, which the GPU must not write (DS41_TP1_ROTATE_SLOTS)
     Tp2ExpertCacheDir dir;
     std::vector<std::array<uint16_t, kNumExperts>> mem{kNumLayers};
 
-    explicit Rank(const std::array<uint32_t, kNumLayers>& caps) {
+    explicit Rank(const std::array<uint32_t, kNumLayers>& caps, uint32_t w = 0u) : writable(w) {
         Tp2ExpertCacheConfig cfg{};
         cfg.world_size = 2u;
         cfg.expert_slot_bytes = 9437184ULL;
         cfg.has_explicit_layer_caps = true;
         cfg.explicit_layer_caps = caps;
+        cfg.writable_slots = w;
         CHECK(dir.init(cfg));
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             for (uint32_t s = 0u; s < kNumExperts; ++s) mem[l][s] = dir.layer(l).eid_of_slot(s);
@@ -193,10 +195,18 @@ struct Rank {
         LayerReservation res{};
         CHECK(dir.reserve_decode_batch(l, route.data(), route.size(), res, true));
         for (const auto& adm : res.admissions) {
-            if (adm.ram_slot != kNotResident) mem[l][static_cast<uint32_t>(adm.ram_slot)] = adm.expert_id;
+            if (adm.ram_slot == kNotResident) continue;
+            uint32_t at = static_cast<uint32_t>(adm.ram_slot);
+            if (adm.mover_slot != kNotResident) mem[l][at] = std::exchange(mem[l][static_cast<uint32_t>(adm.mover_slot)], kInvalidExpert);
+            if (adm.mover_slot != kNotResident) at = static_cast<uint32_t>(adm.mover_slot);
+            mem[l][at] = adm.expert_id;
         }
         const uint32_t misses = static_cast<uint32_t>(res.admissions.size());
+        const auto     asked  = res.admissions;
         CHECK(dir.commit_reservation(res));
+        for (const auto& adm : asked) {
+            if (adm.mover_slot != kNotResident) dir.layer_mut(l).exchange_slots(static_cast<uint32_t>(adm.ram_slot), static_cast<uint32_t>(adm.mover_slot));
+        }
         return misses;
     }
     uint32_t residents(uint32_t l) const {
@@ -222,11 +232,11 @@ struct Rank {
         const uint64_t loaned = dir.total_loaned_slots();
         CHECK(dir.reclaim_loans_keep_hot(moves, gone));
         CHECK(moves.size() <= loaned && gone.size() <= loaned); // what it reserves before it changes anything
-        for (const auto& ev : gone) CHECK(!dir.is_expert_resident(ev.layer, static_cast<uint16_t>(ev.expert_id)));
+        for (const auto& ev : gone) CHECK(!dir.is_expert_resident(ev.layer, static_cast<uint16_t>(ev.expert_id)) && ev.ram_slot >= static_cast<int32_t>(writable));
         for (const auto& mv : moves) {
             CHECK(mem[mv.layer][static_cast<uint32_t>(mv.from)] == mv.expert_id);
             const auto cap = static_cast<int32_t>(dir.layer(mv.layer).effective_cap());
-            CHECK(mv.from >= cap && mv.to < cap);
+            CHECK(mv.from >= cap && mv.to < cap && mv.to >= static_cast<int32_t>(writable));
             mem[mv.layer][static_cast<uint32_t>(mv.to)] = mv.expert_id;
         }
         for (uint32_t l = 0u; l < kNumLayers; ++l) { // what is behind the caps now belongs to somebody else
@@ -237,13 +247,13 @@ struct Rank {
     }
 };
 
-void test_directory() {
+void test_directory(uint32_t writable) {
     std::array<uint32_t, kNumLayers> caps{}, loan{};
     for (uint32_t l = 0u; l < kNumLayers; ++l) {
         caps[l] = 40u + l;
         loan[l] = l % 7u; // some layers get nothing
     }
-    Rank a(caps), b(caps);
+    Rank a(caps, writable), b(caps, writable);
     std::mt19937 rng(7u);
     size_t moved = 0u, evicted = 0u;
     uint64_t misses_with = 0ULL, misses_without = 0ULL;
@@ -396,7 +406,8 @@ void test_proxy(bool compact, bool compact_file) {
 int main() {
     test_plan();
     test_arena();
-    test_directory();
+    test_directory(0u);
+    test_directory(8u);
     test_proxy(false, false);
     test_proxy(true, false);
     test_proxy(true, true);

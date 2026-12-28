@@ -77,6 +77,9 @@
 #include "ds41_c1_opt_tree.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_pre_think_ckpt.hpp"
+static_assert(ds41::pre_think_ckpt::kCkptId == ds41::ParkedSlotPrefixManager::kCkptPreThink,
+              "pre-think checkpoint id mismatch");
 #include "ds41_reuse_cost.hpp"
 #include "ds41_prefix_split.hpp"
 #include "ds41_prefix_cancel_park.hpp"

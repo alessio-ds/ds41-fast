@@ -824,7 +824,9 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         (use_tp4_ring_graph || (single_rank && effective_dspark_ring_graph()));
     // DS41_DRAFT_VOCAB: head and Markov scan over the kept rows only. Their scores and candidates count these rows; the
     // final pack writes token ids again, so everything behind it is the same.
-    const bool small_vocab = use_full_single_graph_path && use_g16_head && bf16_refine && use_gumbel_top8 && p17f_on &&
+    const bool small_packed = draft_vocab_packed_.valid(); // else the kept rows are the first ones of the 4-bit plane
+    const bool small_head = small_packed ? packed7_ready && !use_g16_head && !int8_head->split_nibble : use_g16_head && bf16_refine;
+    const bool small_vocab = use_full_single_graph_path && small_head && use_gumbel_top8 && p17f_on &&
         use_fused_markov_argmax_eff_r16 && mk_i8_w != nullptr && mk_i8_w == d_dspark_mk_i8_w_ && hybrid_k_race == 0 &&
         !need_draft_logits_buf && !use_causal_refiner && !use_mk_shortlist_1ag && !use_gumbel_1ag &&
         !res16_active && !hfd_active && !p25b_sp_eff &&
@@ -837,7 +839,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     last_draft_vocab_rows_ = V_draft;
     count_draft_vocab(small_vocab);
     const int draft_off = small_vocab ? 0 : vocab_off; // the partial records count from 0, see RowMap
-    const ds41::dspark_p17f::RowMap draft_rows{weights_->lmhead_g16().row_ids, vocab_off};
+    const ds41::dspark_p17f::RowMap draft_rows{draft_vocab_row_ids(), vocab_off};
     const bool mtp2_prune_active =
         will_use_p15d_body && dspark_cfg_.mtp2_demand_prune &&
         (dsp.num_layers >= 2) && (n_base > 0 && n_base < blk) &&
@@ -884,6 +886,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const int y_count = paired_rollout ? std::min<int>(K - 1, gumbel_top8_cfg_.ingraph_ycont) : 0;
 
     auto launch_proposal_int8 = [&](const __nv_bfloat16* input, int rows) {
+        if (small_vocab && small_packed) return dvoc::launch_head(draft_vocab_, draft_vocab_packed_, input, d_logits_local_, rows, H, stream_);
         if (use_g16_head) {
             g16d::Head h;
             const auto& plane = weights_->lmhead_g16();
@@ -2661,7 +2664,7 @@ bool Ds41Tp4Runtime::draft_dspark_fork_continuation(
 
     const int V_local   = ctx.small_vocab ? draft_vocab_.rows : hw.rows;
     const int vocab_off = ctx.small_vocab ? 0 : weights_->head_vocab_offset();
-    const ds41::dspark_p17f::RowMap draft_rows{weights_->lmhead_g16().row_ids, weights_->head_vocab_offset()};
+    const ds41::dspark_p17f::RowMap draft_rows{draft_vocab_row_ids(), weights_->head_vocab_offset()};
     const int D_mk      = eff_mk_embed.cols;
     const int H         = kHiddenSize;
     const int conf_proj_len = eff_conf_proj.valid()

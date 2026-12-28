@@ -606,7 +606,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
             }
             const int32_t ckpt_id = spec_k_cmd;
             if (reset_slot_id < 0 || static_cast<size_t>(reset_slot_id) >= engine->slot_checkpoints.size() ||
-                ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) {
+                ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxStoredCheckpoints) {
                 return DS41_ERR_INTERNAL;
             }
             return checkpoint_slot_apply_and_vote_locked(engine, reset_slot_id, ckpt_id)

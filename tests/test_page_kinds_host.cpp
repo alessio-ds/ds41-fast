@@ -18,12 +18,12 @@ using namespace ds41::page_kinds;
 constexpr size_t P = kPageBytes;
 
 void test_switch() {
-    const auto is = [](Switch s, bool weights, bool experts, bool speeds) { return s.weights() == weights && s.experts() == experts && s.speeds() == speeds; };
+    const auto is = [](Switch s, bool weights, bool experts) { return s.weights() == weights && s.experts() == experts; };
     for (const int world : {1, 2, 3, 4}) {
-        CHECK(is(switch_of(nullptr, world), true, true, true));
-        CHECK(is(switch_of("0", world), false, false, true) && is(switch_of("", world), false, false, true) && is(switch_of("3", world), false, false, true));
-        CHECK(is(switch_of("1", world), true, true, true) && is(switch_of("2", world), true, false, true));
-        CHECK(is(switch_of("-1", world), false, false, false));
+        CHECK(is(switch_of(nullptr, world), true, true) && is(switch_of("", world), true, true));
+        CHECK(is(switch_of("0", world), false, false) && is(switch_of("3", world), false, false));
+        CHECK(is(switch_of("1", world), true, true) && is(switch_of("2", world), true, false));
+        CHECK(is(switch_of("-1", world), false, false));
     }
 }
 

@@ -413,12 +413,15 @@ struct AutoSlotBudget {
 
     // The layers outside the display carve-out stay within the RAM budget. Which layers fit into the carve-out
     // depends on their caps, so each total is planned on its own: a smaller one can need more RAM.
-    bool fits(uint32_t total, ds41::tp2_budget::CapProfile profile) const noexcept {
+    bool fits(uint32_t total, ds41::tp2_budget::CapProfile profile, uint32_t slots_outside = 0u) const noexcept {
         std::array<uint32_t, ds41::tp2::kNumLayers> caps{};
         uint32_t mn = 0u;
         uint32_t mx = 0u;
-        return compute_stage_a_layer_caps_for_total(total, caps, mn, mx, min_layer_cap, profile) &&
-               total <= max_total(plan_carveout_resident_bytes(caps, slot_bytes, carveout_remaining_bytes));
+        if (!compute_stage_a_layer_caps_for_total(total, caps, mn, mx, min_layer_cap, profile)) return false;
+        if (ds41::tp2::rotate_slots_fit(slots_outside, mn)) { // else the server runs without them
+            for (uint32_t& c : caps) c -= slots_outside;
+        }
+        return total <= max_total(plan_carveout_resident_bytes(caps, slot_bytes, carveout_remaining_bytes));
     }
 };
 static_assert(sizeof(AutoSlotBudget) == 6u * sizeof(uint64_t) + 2u * sizeof(uint32_t));
@@ -433,14 +436,15 @@ inline uint32_t solve_auto_total_slots(
     uint32_t min_layer_cap,
     uint32_t fallback_avg_cap,
     ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy,
-    uint64_t target_headroom_mib = kDefaultAutoHeadroomMiB
+    uint64_t target_headroom_mib = kDefaultAutoHeadroomMiB,
+    uint32_t slots_outside = 0u
 ) noexcept {
     const AutoSlotBudget b{avail_mib, min_free_ram_mib, aux_bytes, carveout_remaining_bytes, slot_bytes,
                            target_headroom_mib, min_layer_cap, fallback_avg_cap};
     const uint32_t ram_only = b.max_total(0ULL);
     if (avail_mib == 0ULL) return ram_only;
     for (uint32_t total = b.max_total(carveout_remaining_bytes); total > ram_only; --total) {
-        if (b.fits(total, profile)) return total;
+        if (b.fits(total, profile, slots_outside)) return total;
     }
     return ram_only;
 }
@@ -451,28 +455,29 @@ inline uint32_t solve_auto_total_slots(
 inline uint32_t solve_common_auto_total_slots(
     const AutoSlotBudget* ranks,
     int world_size,
-    ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy
+    ds41::tp2_budget::CapProfile profile = ds41::tp2_budget::CapProfile::Entropy,
+    uint32_t slots_outside = 0u
 ) noexcept {
+    // Rotation is local to one rank. Keep the two-rank budget message unchanged.
+    if (world_size != 1) slots_outside = 0u;
     uint32_t total    = std::numeric_limits<uint32_t>::max();
     uint32_t ram_only = total;
     for (int r = 0; r < world_size; ++r) {
         const AutoSlotBudget& b = ranks[r];
         total = std::min(total, solve_auto_total_slots(
             b.avail_mib, b.min_free_ram_mib, b.aux_bytes, b.carveout_remaining_bytes, b.slot_bytes,
-            b.min_layer_cap, b.fallback_avg_cap, profile, b.target_headroom_mib));
+            b.min_layer_cap, b.fallback_avg_cap, profile, b.target_headroom_mib, slots_outside));
         ram_only = std::min(ram_only, b.max_total(0ULL));
     }
     while (total > ram_only && !std::all_of(ranks, ranks + world_size, [&](const AutoSlotBudget& b) noexcept {
-               return b.fits(total, profile);
+               return b.fits(total, profile, slots_outside);
            })) {
         --total;
     }
     return total;
 }
 
-// `later_bytes`: what the start is known to take after the experts. `advice_headroom_mib`: what the automatic plan leaves
-// (auto_headroom_mib()). A start that is refused is told a setting that leaves as much, because it takes more than the known
-// part. That reserve belongs to the usual engine floor, a higher floor comes on top.
+// `later_bytes`: what the start is known to take after the experts. `advice_headroom_mib`: reserve at the usual floor.
 inline bool check_tp2_mem_budget(
     uint64_t avail_mib,
     uint64_t min_free_ram_mib,
@@ -817,6 +822,7 @@ inline bool preload_residency_from_expb(
     ccfg.prefill_chunk_m         = prefill_chunk_m;
     ccfg.world_size              = expb_idx.hdr.world_size;
     ccfg.expert_slot_bytes       = backing.resident_slot_stride(); // part of the cross-rank startup digest
+    ccfg.writable_slots          = backing.writable_slots();
     set_staging_agreement(ccfg, backing);
     ccfg.boot_meta_digest        = compute_expb_boot_meta_digest(expb_idx);
 
@@ -835,7 +841,7 @@ inline bool preload_residency_from_expb(
             const uint32_t batch = std::min<uint32_t>(max_batch, cap - s);
             for (uint32_t i = 0u; i < batch; ++i) {
                 const uint32_t slot = s + i;
-                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][slot];
+                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][ds41::tp2::boot_rank_of_slot(slot, cap, ccfg.writable_slots)];
                 uint8_t* read_dst   = read_dst_fn(l, slot, i);
                 uint8_t* res_dst    = backing.resident_slot_ptr(l, slot);
                 if (!read_dst || !res_dst || eid >= ds41::tp2::kNumExperts) {
@@ -854,7 +860,7 @@ inline bool preload_residency_from_expb(
             }
             for (uint32_t i = 0u; i < batch; ++i) {
                 const uint32_t slot = s + i;
-                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][slot];
+                const uint16_t eid  = expb_idx.eid_of_disk_slot[l][ds41::tp2::boot_rank_of_slot(slot, cap, ccfg.writable_slots)];
                 uint8_t* res_dst    = backing.resident_slot_ptr(l, slot);
                 if (!ds41::tp2::write_resident_slot(
                         res_dst, static_cast<const uint8_t*>(ops[i].dst), slot_bytes, commit_slot_fn)) {
@@ -899,14 +905,21 @@ inline bool preload_mode_a_residency_from_expb(
         return false;
     }
     const uint32_t max_batch = std::min<uint32_t>(backing.demand_staging_slots, 16u);
+    // DS41_TP1_ROTATE_SLOTS: a slot that the drive can write is read in place. If a ring does not know that memory, it is a slot as
+    // the others, and `copy_to_resident` has to reach it, too.
+    const uint32_t in_place = backing.cells != nullptr && backing.cells->may_swap() ? backing.writable_slots() : 0u;
     return preload_residency_from_expb(
         expb_idx, layer_caps, prefill_chunk_m,
         ds41::tp2::PoolBackingMode::HybridCudaMallocHostNuma, max_batch,
         uring, backing, split_table, cache_dir, out_residency_digest_u64,
-        [&](uint32_t, uint32_t, uint32_t i) noexcept { return backing.demand_staging_ptr(i); },
-        [&](uint32_t, uint32_t, uint32_t) noexcept { return backing.demand_staging_buf_idx; },
+        [&](uint32_t l, uint32_t slot, uint32_t i) noexcept {
+            return slot < in_place ? backing.resident_slot_ptr(l, slot) : backing.demand_staging_ptr(i);
+        },
+        [&](uint32_t l, uint32_t slot, uint32_t i) noexcept {
+            return slot < in_place ? backing.cells->home(l, slot).buf : backing.demand_staging_buf(i);
+        },
         [&](uint8_t* res_dst, const uint8_t* stg_src, size_t bytes) {
-            return copy_to_resident(res_dst, stg_src, bytes);
+            return res_dst == stg_src || copy_to_resident(res_dst, stg_src, bytes);
         },
         err_out, eviction);
 }
@@ -1001,6 +1014,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_kv_vmm.hpp"
 #include "ds41_prefix_image.hpp"
 #include "ds41_prefix_resume.hpp"
+#include "ds41_pre_think_ckpt.hpp"
 #include "ds41_dspark_diet.hpp"
 #include "ds41_dspark_moe_m3_pdl.hpp"
 #include "ds41_early_work.hpp"
@@ -2569,6 +2583,9 @@ struct SlotStateCheckpoint {
     // Zero-copy in-place resident finish (`ckpt 1`) metadata (0 D2H, 0 H2D, 0 sync!)
     bool     resident_in_place = false;
     ResidentSlotCheckpointMeta resident_meta{};
+    // Compact continuation-only pre-<think> carry delta for `seq_len - 1` (DS41_PRE_THINK_CKPT=1).
+    // 0 B when `seq_len` is odd; 12 KiB (FP32 carry_ckv + carry_cscore for L2/L8/L14) when even.
+    ds41::pre_think_ckpt::PreThinkCarryDelta pre_think{};
 
     void invalidate() noexcept {
         seq_len = 0;
@@ -2581,6 +2598,12 @@ struct SlotStateCheckpoint {
         dspark_win_valid_count = 0;
         resident_in_place = false;
         resident_meta.invalidate();
+        pre_think.invalidate();
+    }
+
+    bool pre_think_valid_for(int32_t target_seq_len) const noexcept {
+        return valid() && !resident_in_place && target_seq_len > 0 &&
+               seq_len == target_seq_len + 1 && pre_think.valid_for(seq_len);
     }
 
     bool valid() const noexcept {
@@ -3734,8 +3757,14 @@ public:
     bool restore_slot_state(
         int slot_id,
         const SlotStateCheckpoint& snap,
-        std::string* err_out = nullptr
+        std::string* err_out = nullptr,
+        int32_t pre_think_seq_len = 0
     );
+    bool pre_think_ckpt_enabled() const noexcept { return pre_think_ckpt_enabled_; }
+    void set_pre_think_ckpt_enabled(bool enabled) noexcept { pre_think_ckpt_enabled_ = enabled; }
+    uint64_t pre_think_ckpt_startup_tag() const noexcept {
+        return ds41::pre_think_ckpt::startup_tag(pre_think_ckpt_enabled_);
+    }
     // DS41_PREFIX_RESUME: keep compressed KV [0, keep_len), zero the SWA rings and
     // 2:1 carries, set seq_len = replay_start and arm the [replay_start, keep_len)
     // write redirect for the first replay chunk (see include/ds41_prefix_resume.hpp).
@@ -5146,6 +5175,104 @@ private:
     __nv_bfloat16* d_batch_taps_         = nullptr; // [dspark_max_tap_rows_, dspark_num_taps_, 5120]
     __nv_bfloat16* d_slot_last_hidden_   = nullptr; // [max_slots, 5120]
     __nv_bfloat16* d_batch_last_hidden_  = nullptr; // [dspark_max_tap_rows_, 5120]
+    // DS41_PRE_THINK_CKPT=1: per-slot raw FP32 carry staging for row (P - 2)
+    // across L2/L8/L14 (768 KiB for 64 slots) + 16 KiB 4-rank SP AllGather staging buffer.
+    bool                 pre_think_ckpt_enabled_  = false;
+    float*               d_pre_think_carry_ckv_   = nullptr; // [max_slots, 3, 512]
+    float*               d_pre_think_carry_cscore_= nullptr; // [max_slots, 3, 512]
+    float*               d_pre_think_ag_buf_      = nullptr; // [kWorldSize, 2 * 512]
+    std::vector<int32_t>  pre_think_prompt_seq_len_;
+    std::vector<uint64_t> pre_think_prompt_epoch_;
+    std::vector<int32_t>  pre_think_arm_seq_len_;
+    std::vector<uint64_t> pre_think_arm_epoch_;
+    std::vector<int32_t>  pre_think_carry_seq_len_;
+    std::vector<uint64_t> pre_think_carry_epoch_;
+    std::vector<uint8_t>  pre_think_carry_mask_;
+    std::vector<ds41::pre_think_ckpt::CaptureTarget> pre_think_targets_scratch_;
+
+    void clear_pre_think_slot_state(int slot_id) noexcept {
+        if (slot_id < 0 || static_cast<size_t>(slot_id) >= pre_think_prompt_seq_len_.size()) return;
+        const size_t si = static_cast<size_t>(slot_id);
+        pre_think_prompt_seq_len_[si] = 0;
+        pre_think_prompt_epoch_[si]   = 0u;
+        pre_think_arm_seq_len_[si]    = 0;
+        pre_think_arm_epoch_[si]      = 0u;
+        pre_think_carry_seq_len_[si]  = 0;
+        pre_think_carry_epoch_[si]    = 0u;
+        pre_think_carry_mask_[si]     = 0u;
+    }
+
+    void arm_pre_think_capture(
+        const int32_t* slot_ids,
+        const int32_t* token_ids,
+        const int32_t* positions,
+        int M,
+        uint32_t prompt_total_len,
+        const ForwardOutput* out
+    ) {
+        if (!pre_think_ckpt_enabled_ || pre_think_prompt_seq_len_.empty()) return;
+        const bool last_only   = out != nullptr && out->lm_head_last_row_only;
+        const bool slice_tails = out != nullptr && out->lm_head_slice_tails_only;
+        const bool skip_head   = out != nullptr && out->skip_lm_head;
+        ds41::pre_think_ckpt::find_capture_targets(
+            slot_ids, token_ids, positions, M, prompt_total_len,
+            last_only, slice_tails, skip_head, cfg_.max_slots, pre_think_targets_scratch_);
+        for (const auto& t : pre_think_targets_scratch_) {
+            const size_t si = static_cast<size_t>(t.slot_id);
+            const uint64_t ep = kv_pool_.slot_reset_epoch(t.slot_id);
+            if (t.is_think_end) {
+                pre_think_prompt_seq_len_[si] = t.prompt_seq_len;
+                pre_think_prompt_epoch_[si]   = ep;
+                if (t.needs_carry) {
+                    pre_think_arm_seq_len_[si]   = t.prompt_seq_len;
+                    pre_think_arm_epoch_[si]     = ep;
+                    pre_think_carry_seq_len_[si] = t.prompt_seq_len;
+                    pre_think_carry_epoch_[si]   = ep;
+                    pre_think_carry_mask_[si]    = 0u;
+                } else {
+                    pre_think_arm_seq_len_[si]   = 0;
+                    pre_think_arm_epoch_[si]     = 0u;
+                    pre_think_carry_seq_len_[si] = 0;
+                    pre_think_carry_epoch_[si]   = 0u;
+                    pre_think_carry_mask_[si]    = 0u;
+                }
+            } else {
+                clear_pre_think_slot_state(t.slot_id);
+            }
+        }
+    }
+
+    bool pre_think_arm_matches(int slot_id, int32_t pos) const noexcept {
+        if (!pre_think_ckpt_enabled_ || slot_id < 0 ||
+            static_cast<size_t>(slot_id) >= pre_think_arm_seq_len_.size()) {
+            return false;
+        }
+        const size_t si = static_cast<size_t>(slot_id);
+        const int32_t armed_p = pre_think_arm_seq_len_[si];
+        return armed_p >= 2 && pos == armed_p - 1 &&
+               pre_think_arm_epoch_[si] == kv_pool_.slot_reset_epoch(slot_id);
+    }
+
+    bool pre_think_ready_for_ckpt(int slot_id, int32_t seq_len, bool* out_needs_carry) const noexcept {
+        if (out_needs_carry) *out_needs_carry = false;
+        if (!pre_think_ckpt_enabled_ || seq_len < 2 || slot_id < 0 ||
+            static_cast<size_t>(slot_id) >= pre_think_prompt_seq_len_.size()) {
+            return false;
+        }
+        const size_t si = static_cast<size_t>(slot_id);
+        const uint64_t ep = kv_pool_.slot_reset_epoch(slot_id);
+        if (pre_think_prompt_seq_len_[si] != seq_len || pre_think_prompt_epoch_[si] != ep) return false;
+        const bool need_carry = ds41::pre_think_ckpt::needs_carry_capture(seq_len);
+        if (need_carry) {
+            if (!d_pre_think_carry_ckv_ || !d_pre_think_carry_cscore_) return false;
+            if (pre_think_carry_seq_len_[si] != seq_len || pre_think_carry_epoch_[si] != ep ||
+                pre_think_carry_mask_[si] != ds41::pre_think_ckpt::kAllSourcesMask) {
+                return false;
+            }
+        }
+        if (out_needs_carry) *out_needs_carry = need_carry;
+        return true;
+    }
     int32_t*       d_tap_slot_dst_       = nullptr; // [max_M] (>=0 => also write to d_slot_taps_[dst])
     __nv_bfloat16* d_dspark_main_in_     = nullptr; // [max_slots, dspark_num_taps_ * 5120]
     __nv_bfloat16* d_dspark_main_x_      = nullptr; // [max_slots, 5120]
@@ -5218,6 +5345,7 @@ private:
     int              dspark_int4_hidden_    = 0;
     // DS41_DRAFT_VOCAB: the drafter leaves out the tokens of scripts that the text does not use.
     bool init_draft_vocab(std::string* err_out);
+    bool init_draft_vocab_packed(ds41::draft_vocab::Mode mode, std::string* err_out);
     // `token`: the last one of the text, at position `anchor`. It may not have been fed yet.
     bool draft_vocab_fits(int slot, int token, int anchor) const noexcept {
         return draft_vocab_.rows > 0 && ds41::draft_vocab::kept(token) &&
@@ -5227,7 +5355,11 @@ private:
                            const ds41::SampleParams* sample_params, int B) const noexcept;
     void count_draft_vocab(bool small) noexcept;
     int  last_draft_vocab_rows_ = 0;
-    ds41::draft_vocab::Tables     draft_vocab_{};
+    const int32_t* draft_vocab_row_ids() const noexcept {
+        return draft_vocab_packed_.row_ids != nullptr ? draft_vocab_packed_.row_ids : weights_->lmhead_g16().row_ids;
+    }
+    ds41::draft_vocab::Tables       draft_vocab_{};
+    ds41::draft_vocab::PackedTables draft_vocab_packed_{}; // three and four nodes: copies of the kept rows of the draft head
     ds41::draft_vocab::Follow     draft_vocab_follow_;
     ds41::draft_vocab::Mode       draft_vocab_mode_ = ds41::draft_vocab::Mode::Off;
     struct { uint64_t drafts = 0, small = 0, choices = 0; } draft_vocab_count_;
@@ -5731,6 +5863,7 @@ private:
         return w;
     }
     bool resolve_tp2_compact_slots(bool is_mode_a, bool& out_compact, uint32_t& out_loan, bool& out_large_banks, std::string* err_out);
+    bool alloc_writable_slabs(uint32_t slots_per_layer, uint64_t slot_bytes);
     void destroy_nvme_offload(bool preserve_gpu_bufs) noexcept;
     bool init_tp2_display_carveout(int cuda_device) noexcept;
     // Latches an NVMe fault for the GPU and stops the transport, so that the peer rank fails too instead of waiting.
@@ -6020,6 +6153,8 @@ private:
     bool                       offload_doorbell_first_ran_ = false; // a pass has taken it, and the log says so
     ds41::cold_shield::Config  cold_shield_cfg_{};    // DS41_TP2_COLD_SHIELD*, off without the offload
     ds41::tp2::Tp2HostNumaSlab tp2_probation_slab_{}; // W13 bytes read ahead for the next layer
+    std::vector<ds41::tp2::Tp2HostNumaSlab> tp2_writable_slabs_; // DS41_TP1_ROTATE_SLOTS
+    ds41::tp2::DriveCells      tp2_drive_cells_{};
     ds41::tp2::Tp2ExpertCacheDir         tp2_cache_dir_{};
     ds41::tp2::NvmeArbiter               tp2_arbiter_{};
     ds41::tp2::Tp2NvmeUringEngine        tp2_uring_{};

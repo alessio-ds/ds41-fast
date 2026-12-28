@@ -779,6 +779,11 @@ static void test_wave_b2_source_wiring_invariants() {
     const size_t pos_w2  = sp_src.find("err = launch_tp2_wait_cold(", pbp_pos);
     CHECK(pos_ep != std::string::npos && pos_w2 != std::string::npos && pos_w13 < pos_ep && pos_ep < pos_w2);
     CHECK(dec_block.find("early_promote ? promo_cfg.grid_ctas : 0, d_tp2_promo_orders_") < pos_fin_sh);
+    // DS41_TP1_ROTATE_SLOTS: the movers in front of the wait for W13, their copy behind the kernel that fetches the orders.
+    const size_t pos_mw = sp_src.find("rt_tp2_wait_movers_kernel<<<", pbp_pos);
+    const size_t pos_mc = sp_src.find("rt_tp2_copy_movers_kernel<<<", pbp_pos);
+    CHECK(pos_mw != std::string::npos && pos_mw < pos_mc && pos_mc < sp_src.find("err = launch_tp2_wait_cold_w13(", pbp_pos));
+    CHECK(dec_block.find("tp2_drive_cells_ && tp2_drive_cells_.may_swap()}") < pos_fin_sh);
     CHECK(dec_block.find("d_moe_act_sc_, dead_sc_bytes, early_promote, d_tp2_promo_orders_, hold)") != std::string::npos);
 
     // Separate L2 discard launches eliminated from decode branch (-2 launches/layer = -80/step)
@@ -878,7 +883,8 @@ void test_promotion_stream_joins() {
     CHECK(fwd.find("if (!tp2_finish_broken_pass(err_out)) return false;", tokens) < fwd.find("tp2_ws_claim(ws_rows, err_out)", tokens));
     CHECK(layer.find("if (!tp2_finish_broken_pass(err_out) || !tp2_ws_claim(ds41::tp2_ws::kAllRows, err_out)) return false;") != std::string::npos);
     const size_t paired = fwd.find("bool Ds41Tp4Runtime::forward_tokens_paired_32k(");
-    CHECK(fwd.find("if (!tp2_finish_broken_pass(err_out)) return fail_tp2_lm();", paired) < fwd.find("load_req_seq_acquire()", paired));
+    const size_t seed_chunk = fwd.find("tp2_begin_seed_chunk(slot_ids, positions, M_pair);", paired);
+    CHECK(seed_chunk != std::string::npos && fwd.find("if (!tp2_quiesce_decode(err_out)) return fail_tp2_lm();", paired) < seed_chunk);
     const size_t opened = fwd.find("tp2_pass_open_ = tp2_promo_in_wait_ != 0;", tokens), closed = fwd.find("tp2_pass_open_ = false;", opened);
     CHECK(opened < fwd.find("exec_decode_segment(kDecodeGraphSegmentA", tokens) && closed > fwd.find("exec_decode_segment(kDecodeGraphSegmentC", tokens));
     CHECK(closed > fwd.find("exec_decode_segment(kDecodeGraphSegmentFull", tokens) && count_of(fwd, "tp2_pass_open_ = false;") == 1u);
@@ -903,6 +909,7 @@ void test_promotion_stream_joins() {
     CHECK(init.find("    tp2_promo_in_wait_ = 0;") != std::string::npos && init.find("getenv(\"DS41_TP2_PROMO_IN_WAIT") == std::string::npos);
     const size_t quiesce = moe.find("bool Ds41Tp4Runtime::tp2_quiesce_decode(");
     CHECK(moe.find("if (!tp2_finish_broken_pass(err_out)) return false;", quiesce) < moe.find("load_req_seq_acquire()", quiesce));
+    CHECK(moe.find("if (!tp2_proxy_.residents_in_place())", quiesce) < moe.find("return true;", quiesce));
     CHECK(init.find("(tp2_promo_late_ || tp2_cold_beside_) &&") != std::string::npos);
     // The end of a graph segment and of an eager pass, and their error exits, join s_aux_ through this function.
     const size_t rejoin = layer.find("bool Ds41Tp4Runtime::rejoin_aux_stream_checked(");

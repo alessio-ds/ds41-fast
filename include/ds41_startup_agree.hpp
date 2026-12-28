@@ -63,10 +63,14 @@ enum StartupSettings : uint32_t {
     STARTUP_SETTING_DEC_CQSP64_TP2     = 1u << 2, // two ranks: DS41_DEC_CQSP64=1, there it is off by default
     STARTUP_SETTING_DENSE_RAW          = 1u << 3, // two ranks: DS41_DENSE_ONE_COPY=0
     STARTUP_SETTING_NO_ROW_LOGITS      = 1u << 4, // cannot gather the logits of a row. The switches of the ring are agreed before
+    STARTUP_SETTING_DRAFT_VOCAB        = 1u << 5, // DS41_DRAFT_VOCAB=0, three ranks: 1
+    STARTUP_SETTING_DRAFT_VOCAB_PICK   = 1u << 6, // DS41_DRAFT_VOCAB=2
+    STARTUP_SETTING_PRE_THINK_CKPT     = 1u << 7, // DS41_PRE_THINK_CKPT=0, three ranks: 1
 };
 inline constexpr uint32_t kStartupSettingsValidMask =
     STARTUP_SETTING_ATTN_DECODER_WHOLE | STARTUP_SETTING_DEC_CQSP64_OFF | STARTUP_SETTING_DEC_CQSP64_TP2 | STARTUP_SETTING_DENSE_RAW |
-    STARTUP_SETTING_NO_ROW_LOGITS;
+    STARTUP_SETTING_NO_ROW_LOGITS | STARTUP_SETTING_DRAFT_VOCAB | STARTUP_SETTING_DRAFT_VOCAB_PICK |
+    STARTUP_SETTING_PRE_THINK_CKPT;
 
 inline std::string format_startup_settings(uint32_t bits) {
     std::string out;
@@ -79,6 +83,8 @@ inline std::string format_startup_settings(uint32_t bits) {
         if (!out.empty()) out += ", ";
         out += "DS41_BATCH_INVARIANT_EXACT or DS41_TC_DECODE_GEMV";
     }
+    if (bits & (STARTUP_SETTING_DRAFT_VOCAB | STARTUP_SETTING_DRAFT_VOCAB_PICK)) out += out.empty() ? "DS41_DRAFT_VOCAB" : ", DS41_DRAFT_VOCAB";
+    if (bits & STARTUP_SETTING_PRE_THINK_CKPT) out += out.empty() ? "DS41_PRE_THINK_CKPT" : ", DS41_PRE_THINK_CKPT";
     return out.empty() ? "unknown" : out;
 }
 
@@ -144,7 +150,9 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // 26: CMD_GRAMMAR_MASK without masks brings the logits of the rows to rank 0. An older rank ends on it.
 // 27: before a picture goes over the ring, before the forward behind it, before a shared encode and before the log
 // probabilities of a prompt, all ranks vote that they have the command. An older rank would wait for the data instead.
-inline constexpr uint64_t kStartupProtocolRev = 27ULL;
+// 28: no new command. DS41_DRAFT_VOCAB and DS41_PRE_THINK_CKPT leave no trace in the agreement while they are off, the default
+// with three ranks. So an older rank would join there without a word.
+inline constexpr uint64_t kStartupProtocolRev = 28ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and

@@ -40,8 +40,8 @@ inline constexpr double   kAttnL2pfDefaultMb        = 2.0;  // v0.7.9 (was 9.0)
 inline constexpr double   kAttnL2pfHardMaxMb        = 20.0; // Below GB10's 24 MiB L2
 inline constexpr int      kAttnL2pfDefaultCtas      = 1;    // v0.7.9 (was 2)
 inline constexpr uint32_t kAttnL2pfDefaultPaceNs    = 128u; // v0.7.9 (was 0)
-// Two nodes (TpFeaturePolicy::long_core_l2pf): wo_a is 16.8 MB per node, and the attention core leaves DRAM idle long enough
-// for most of it. One CTA would take longer than the core for that, four do not.
+// Two and four nodes (TpFeaturePolicy::long_core_l2pf): the attention core leaves DRAM idle long enough for most of wo_a
+// (16.8 MB per node with two), or all of it and the start of wo_b (four). One CTA would take longer than the core, four do not.
 inline constexpr double   kAttnL2pfLongMb           = 12.0;
 inline constexpr int      kAttnL2pfLongCtas         = 4;
 
@@ -120,7 +120,7 @@ inline int env_attn_l2pf_max_m() noexcept {
     return std::min(m, kAttnL2pfHardMaxM);
 }
 
-// `long_core` = TpFeaturePolicy::long_core_l2pf: two nodes have their own defaults.
+// `long_core` = TpFeaturePolicy::long_core_l2pf: two and four nodes have their own defaults.
 inline size_t env_attn_l2pf_cap_bytes(bool long_core = false) noexcept {
     const char* v = std::getenv("DS41_ATTN_L2PF_MB");
     double mb = long_core ? kAttnL2pfLongMb : kAttnL2pfDefaultMb;
@@ -164,7 +164,7 @@ inline uint32_t env_attn_l2pf_pace_ns() noexcept {
 // AllReduce, >= ~80 us at C1), so the prefetch must finish well before. Nominal duration:
 //   paced:   ceil(lines / (CTAS * 128)) * PACE_NS      (lines = bytes / 128)
 //   unpaced: bytes / 200 GB/s                          (DRAM-bound issue)
-// The default 2 MiB / 1 CTA / 128 ns is 16.4 us; the cap trims only larger configurations.
+// The defaults, 2 MiB / 1 CTA / 128 ns (16.4 us) and 12 MiB / 4 CTAs / 128 ns (24.6 us), are below the cap.
 inline constexpr uint64_t kAttnL2pfMaxNs       = 48000u;
 inline constexpr double   kAttnL2pfUnpacedGbps = 200.0;
 

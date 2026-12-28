@@ -1,6 +1,7 @@
 // Host tests of include/ds41_edit_copy.hpp: what the edit cursor learns, when it says nothing, and that no input breaks it.
 #include "../include/ds41_edit_copy.hpp"
 #include "../include/ds41_fast.h"
+#include "edit_copy_toy.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -31,37 +32,6 @@ using ds41::edit_copy::EditCopy;
 
 static int g_fail = 0;
 #define CHECK(c, ...) do { if (!(c)) { ++g_fail; std::printf("FAIL %s:%d %s: ", __FILE__, __LINE__, #c); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
-
-// Splits as the real tokenizer does at the places the cursor relies on: a word with the space in front of it, up to
-// three digits, a run of other characters.
-struct Toy {
-    std::unordered_map<std::string, int32_t> id;
-    std::vector<std::string> tok{"", "", "", ""}; // special tokens: a tag of tool calls, and the three below
-    static constexpr int32_t kEnd = 1, kUser = 2, kAssistant = 3;
-    int32_t get(const std::string& s) { auto [it, isnew] = id.emplace(s, static_cast<int32_t>(tok.size())); if (isnew) tok.push_back(s); return it->second; }
-    std::vector<int32_t> encode(const std::string& s) {
-        std::vector<int32_t> out;
-        const auto alpha = [](char c) { return ds41::edit_copy::is_alpha(static_cast<uint8_t>(c)); };
-        const auto digit = [](char c) { return ds41::edit_copy::is_digit(static_cast<uint8_t>(c)); };
-        for (size_t i = 0; i < s.size();) {
-            size_t e = i;
-            if (alpha(s[i]) || (s[i] == ' ' && i + 1 < s.size() && alpha(s[i + 1]))) { ++e; while (e < s.size() && alpha(s[e])) ++e; }
-            else if (digit(s[i])) while (e < s.size() && digit(s[e]) && e - i < 3) ++e;
-            else { ++e; while (e < s.size() && !alpha(s[e]) && !digit(s[e]) && s[e] != ' ' && s[e - 1] != '\n') ++e; }
-            out.push_back(get(s.substr(i, e - i)));
-            i = e;
-        }
-        return out;
-    }
-};
-static std::string_view toy_text(void* c, int32_t id) { return static_cast<Toy*>(c)->tok[static_cast<size_t>(id)]; }
-static int toy_encode(void* c, const uint8_t* s, int n, int32_t* out, int cap) {
-    const auto v = static_cast<Toy*>(c)->encode(std::string(reinterpret_cast<const char*>(s), static_cast<size_t>(n)));
-    if (static_cast<int>(v.size()) > cap) return -1;
-    std::copy(v.begin(), v.end(), out);
-    return static_cast<int>(v.size());
-}
-static ds41::edit_copy::Tokenizer tokenizer(Toy& toy) { return {&toy, toy_text, toy_encode, Toy::kEnd, Toy::kUser, Toy::kAssistant}; }
 
 struct Walk { int tokens = 0, steps = 0, wrong = 0; double covered() const { return tokens ? 1.0 - double(steps) / tokens : 0; } };
 // Writes `answer` step by step with drafts of the cursor, counted from byte `from`.
@@ -430,6 +400,157 @@ static void test_out_of_memory() {
     }
 }
 
+// Several chats at once: what one of them enters the shared row budget with.
+static void test_offer() {
+    using ds41::edit_copy::Offer; using ds41::edit_copy::offer;
+    Toy toy;
+    std::string text;
+    for (int i = 0; i < 40; ++i) text += "{\"id\": " + std::to_string(100 + i) + ", \"name\": \"item\", \"state\": \"open\"}\n";
+    const auto prompt = toy.encode(text), answer = toy.encode(text.substr(0, 900));
+    const auto other = toy.encode("The river was high that spring and nobody in the village wanted to cross it before the bridge had been looked at.");
+    const auto behind_with = [&](const std::vector<int32_t>& p, const std::vector<int32_t>& a, size_t n) { // its text still waits
+        auto e = std::make_unique<EditCopy>(tokenizer(toy));
+        for (size_t i = 0; i < n; ++i) ds41::edit_copy::commit(e, p, a[i]);
+        return e;
+    };
+    const auto chat = [&](const std::vector<int32_t>& p, const std::vector<int32_t>& a, size_t n) {
+        auto e = behind_with(p, a, n);
+        e->catch_up();
+        return e;
+    };
+    constexpr size_t at = 60;
+    { // no drafter, or one that is unsure: the copy alone. One that is sure of the same tokens: the copy goes on behind them.
+        auto e = chat(prompt, answer, at);
+        const Draft d = e->propose(15), behind = e->propose(12, answer.data() + at, 3);
+        CHECK(d.n == 15 && behind.n == 12, "the answer copies: %d and %d tokens", d.n, behind.n);
+        for (const bool drafter : {false, true}) {
+            std::vector<float> s;
+            if (drafter) s = {0.4f, 0.1f, 0.05f};
+            std::vector<int32_t> copy;
+            CHECK(offer(e, 15, answer.data() + at, s, copy) == Offer::kInstead && copy.size() == 15 && s.size() == 15, "a copy instead");
+            float all = 1.f;
+            for (size_t j = 0; j < s.size(); ++j) CHECK(copy[j] == d.token[j] && s[j] == (all *= d.p[j]), "token %zu of the copy", j);
+        }
+        std::vector<float> s{0.99f, 0.98f, 0.97f};
+        std::vector<int32_t> copy;
+        CHECK(offer(e, 15, answer.data() + at, s, copy) == Offer::kBehind && copy.size() == 12 && s.size() == 15, "a copy behind the drafter");
+        CHECK(s[0] == 0.99f && s[2] == 0.97f && s[3] == 0.97f * behind.p[0], "the chances go on from the drafter's");
+        for (size_t j = 0; j < copy.size(); ++j) CHECK(copy[j] == behind.token[j] && (j == 0 || s[3 + j] <= s[2 + j]), "token %zu behind the drafter", j);
+        for (const int cap : {-1, 0, 1, 2, 3, 4, 5, 9}) { // never more than the rows and the request allow, never one token alone
+            std::vector<float> c{0.99f, 0.98f, 0.97f};
+            std::vector<int32_t> t;
+            const Offer o = offer(e, cap, answer.data() + at, c, t);
+            CHECK(o == Offer::kNoCopy ? t.empty() && c.size() == 3 : static_cast<int>(c.size()) <= cap && t.size() >= 2, "at most %d drafts", cap);
+            CHECK(o == Offer::kNoCopy || c.size() == t.size() + (o == Offer::kBehind ? 3u : 0u), "a chance for every draft, at most %d", cap);
+        }
+    }
+    { // the drafter's tokens are not in the copy: nothing goes behind them
+        auto e = chat(prompt, answer, at);
+        std::vector<float> s{0.99f, 0.98f, 0.97f};
+        std::vector<int32_t> copy;
+        const Offer o = offer(e, 5, other.data(), s, copy);
+        CHECK(o == Offer::kNoCopy && s.size() == 3 && copy.empty(), "the drafter leaves the copy");
+    }
+    { // an answer that does not copy gets none, even where a passage repeats
+        std::vector<int32_t> a;
+        std::mt19937 rng(7);
+        while (a.size() < 300) a.push_back(other[rng() % other.size()]);
+        a.insert(a.end(), answer.begin(), answer.begin() + 30);
+        auto e = chat(prompt, a, a.size());
+        std::vector<float> c;
+        std::vector<int32_t> copy;
+        CHECK(e->propose(15).n >= 2 && !e->right_one_in(ds41::edit_copy::kChatsRightOneIn), "there is a copy, but little was copied so far");
+        CHECK(offer(e, 15, nullptr, c, copy) == Offer::kNoCopy && c.empty() && copy.empty(), "no copy in an answer that does not copy");
+    }
+    { // a chat comes back after a long answer: a step works through a part of it, and until all is done there is no copy
+        auto e = behind_with(prompt, answer, answer.size() - 20), twin = chat(prompt, answer, answer.size() - 20);
+        const Draft d = twin->propose(15);
+        int steps = 0;
+        std::vector<float> s;
+        std::vector<int32_t> copy;
+        while (steps < 100 && offer(e, 15, nullptr, s, copy) == Offer::kNoCopy) ++steps;
+        CHECK(copy.size() == static_cast<size_t>(d.n) && std::equal(copy.begin(), copy.end(), d.token), "the same copy as without the wait");
+        const int full = static_cast<int>((answer.size() - 20) / ds41::edit_copy::kChatsLearnMost); // the prompt takes a part of the first step
+        CHECK(steps == full || steps == full + 1, "%d steps for %zu tokens", steps, answer.size() - 20);
+    }
+    { // the same for a long prompt: a part of it per step
+        std::vector<int32_t> book;
+        while (book.size() < 30000) book.insert(book.end(), other.begin(), other.end());
+        book.insert(book.end(), prompt.begin(), prompt.end());
+        auto e = behind_with(book, answer, 30), twin = chat(book, answer, 30);
+        const Draft d = twin->propose(15);
+        int steps = 0;
+        std::vector<float> s;
+        std::vector<int32_t> copy;
+        while (steps < 100 && offer(e, 15, nullptr, s, copy) == Offer::kNoCopy) ++steps;
+        CHECK(d.n > 1 && copy.size() == static_cast<size_t>(d.n) && std::equal(copy.begin(), copy.end(), d.token), "the same copy after a long prompt");
+        const size_t part = ds41::edit_copy::kChatsLearnMost * EditCopy::kPromptShare;
+        CHECK(steps == static_cast<int>((book.size() + 30 * EditCopy::kPromptShare - 1) / part), "%d steps for a prompt of %zu tokens", steps, book.size());
+    }
+    { // copies come from the chat's own text: a chat without the list gets none beside one with it
+        auto with = chat(prompt, answer, at), without = chat(other, answer, 12);
+        std::vector<float> s1, s2;
+        std::vector<int32_t> c1, c2;
+        CHECK(offer(with, 15, nullptr, s1, c1) == Offer::kInstead && offer(without, 15, nullptr, s2, c2) == Offer::kNoCopy, "another chat's text");
+    }
+    { // out of memory in any allocation: the copies end, the drafts of the step stay as they were
+        long room = 0;
+        for (;; ++room) {
+            auto tk = tokenizer(toy);
+            tk.text = [](void* c, int32_t id) { const long r = std::exchange(g_room, -1); const auto v = toy_text(c, id); g_room = r; return v; };
+            tk.encode = [](void* c, const uint8_t* t, int n, int32_t* out, int cap) {
+                const long r = std::exchange(g_room, -1); const int k = toy_encode(c, t, n, out, cap); g_room = r; return k; };
+            auto e = std::make_unique<EditCopy>(tk);
+            for (size_t i = 0; i < 50; ++i) ds41::edit_copy::commit(e, prompt, answer[i]); // offer() reads all of it
+            std::vector<float> s{0.99f, 0.98f, 0.97f};
+            std::vector<int32_t> copy;
+            g_ran_out = false; g_room = room;
+            const Offer o = offer(e, 15, answer.data() + 50, s, copy);
+            g_room = -1;
+            if (!g_ran_out) { CHECK(o == Offer::kBehind && e, "with enough memory"); break; }
+            CHECK(o == Offer::kNoCopy && !e && s.size() == 3 && s[2] == 0.97f, "allocation %ld fails", room);
+        }
+        CHECK(room > 10, "only %ld allocations", room);
+        std::unique_ptr<EditCopy> none;
+        std::vector<float> s;
+        std::vector<int32_t> copy;
+        CHECK(offer(none, 15, nullptr, s, copy) == Offer::kNoCopy, "a chat without an index");
+    }
+}
+
+// The order of the lines in the step. tests/test_copy_step_host.cpp runs them.
+static void test_offer_in_the_step() {
+    std::ifstream f("src/engine/12_step_tp4.cuh"), a("src/engine/14_c_api.cuh");
+    const std::string s((std::istreambuf_iterator<char>(f)), {}), api((std::istreambuf_iterator<char>(a)), {});
+    const auto at = [&](const char* text) { const size_t p = s.find(text); CHECK(p != std::string::npos && s.find(text, p + 1) == std::string::npos, "once: %s", text); return p; };
+    const size_t step = at("profiled_budget_step && engine->edit_copy_cfg.several(pre_partition_elig_count);");
+    const size_t may = at("sds.offer_copy = edit_copy_chats_step && r.edit_copy && copy_sampler_ok && !is_tp2_probe(sds) &&\n                             (k_slot > 0 || !tp2_gov_step);");
+    const size_t look = at("!sds.used_copy_draft && !sds.offer_copy && k_slot > 0 && lookup_step && allow_copy_slot) {");
+    const size_t offer = at("const auto offer = ds41::edit_copy::offer(");
+    const size_t enter = s.find("cg_surv_probs.push_back(std::move(surv));", offer);
+    const size_t plan = at("cg_surv_probs, std::max(max_spec_k_cap, longest_copy), std::min(max_rows_cap, pcfg.max_rows), mean_ctx,");
+    const size_t keep = s.find("dec_slots[i].keep_drafts(pruned_ks[i]);", plan);
+    const size_t dead = at("if (live < neural) sds.keep_drafts(live);"), split = at("sds.k_neural = sds.neural_drafts();");
+    CHECK(step < may && may < look && look < offer && offer < enter && enter < plan && plan < keep && keep < dead && dead < split, "the order of the step");
+    CHECK(api.find("if (cfg->rank == 0) eng->edit_copy_cfg = ds41::edit_copy::Config::from_env(") != std::string::npos, "rank 0 drafts for all");
+}
+
+static void test_chats_default() {
+    using ds41::edit_copy::Config;
+    const auto at = [](const char* copy, const char* chats) {
+        copy ? setenv("DS41_EDIT_COPY", copy, 1) : unsetenv("DS41_EDIT_COPY");
+        chats ? setenv("DS41_EDIT_COPY_CHATS", chats, 1) : unsetenv("DS41_EDIT_COPY_CHATS");
+        const Config c = Config::from_env(4);
+        unsetenv("DS41_EDIT_COPY"); unsetenv("DS41_EDIT_COPY_CHATS");
+        int most = 0;
+        for (int n = 0; n <= 64; ++n) if (c.several(n)) { CHECK(n >= 2 && (n == 2 || c.several(n - 1)), "from 2 chats on"); most = n; }
+        return most;
+    };
+    for (const char* off : {static_cast<const char*>(nullptr), "", "0", "1", "-4", "many", "4x"}) CHECK(at(nullptr, off) == 0, "off: %s", off ? off : "unset");
+    CHECK(at(nullptr, "2") == 2 && at(nullptr, "8") == 8 && at(nullptr, "40") == 8 && at("6", "4") == 4, "up to this many chats");
+    CHECK(at("0", "8") == 0, "DS41_EDIT_COPY=0 switches off both");
+}
+
 static void test_default() {
     using ds41::edit_copy::Config;
     const auto at = [](const char* v, int world) {
@@ -461,6 +582,9 @@ static void test_length() { // each row costs 1 ms, the steps with the drafter m
 int main() {
     test_default();
     test_length();
+    test_offer();
+    test_offer_in_the_step();
+    test_chats_default();
     test_without_a_tokenizer();
     test_draft_budget();
     test_out_of_memory();

@@ -706,6 +706,9 @@ bool Ds41Tp4Runtime::forward_tokens(
     const bool vision_sp = binv_prefill && vis_chunk_active_ && sp_prefill_eligible_for_rows(M);
     const bool force_prefill_class = micro_forced_class || ((class_chunk || vision_sp) && M <= 1024);
     force_prefill_class_active_ = micro_forced_class || class_chunk;
+    if (!from_l20 && pre_think_ckpt_enabled_ && token_ids != nullptr) {
+        arm_pre_think_capture(slot_ids, token_ids, positions, M, prompt_total_len, out);
+    }
     PrefillCublasLtBlockGuard cublaslt_block_guard(binv_batch_sized);
     log_new_faults();
     ++fault_seq_;
@@ -4341,6 +4344,9 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     }
     if (!tp2_ws_claim(ds41::tp2_ws::kAllRows, err_out)) return false;
     const Tp2WsPass ws_pass(*this, M_pair);
+    if (pre_think_ckpt_enabled_) {
+        arm_pre_think_capture(slot_ids, token_ids, positions, M_pair, prompt_total_len, out);
+    }
 
     auto quarantine_and_reset_slot = [&]() noexcept {
         if (comm_.abort_transport) comm_.abort_transport();
@@ -4594,30 +4600,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             };
 
             // Quiesce any trailing decode doorbell & GPU staging release before touching prefill banks.
-            if (!tp2_finish_broken_pass(err_out)) return fail_tp2_lm();
-            {
-                const uint64_t req_s = tp2_doorbell_host_->load_req_seq_acquire();
-                const uint64_t t0_ns = ds41::tp2::steady_now_ns();
-                while (tp2_doorbell_host_->load_done_seq_acquire() < req_s) {
-                    if (nvme_offload_is_faulted()) { poison_nvme_offload(); return fail_tp2_lm(); }
-                    if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
-                        if (tp2_gpu_fault_host_) __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
-                        poison_nvme_offload();
-                        return fail_tp2_lm();
-                    }
-                    ds41::tp2::cpu_relax();
-                }
-                const uint64_t ptgt = ds41::tp2::abi_host_load_acquire_u64(&tp2_doorbell_host_->out_promo_seq);
-                while (tp2_doorbell_host_->load_promo_done_seq_acquire() < ptgt) {
-                    if (nvme_offload_is_faulted()) { poison_nvme_offload(); return fail_tp2_lm(); }
-                    if (ds41::tp2::steady_now_ns() - t0_ns > 5000000000ULL) {
-                        if (tp2_gpu_fault_host_) __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
-                        poison_nvme_offload();
-                        return fail_tp2_lm();
-                    }
-                    ds41::tp2::cpu_relax();
-                }
-            }
+            if (!tp2_quiesce_decode(err_out)) return fail_tp2_lm();
 
             tp2_begin_seed_chunk(slot_ids, positions, M_pair);
 

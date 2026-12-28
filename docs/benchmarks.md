@@ -16,7 +16,8 @@ This page keeps **measurements on real hardware** (Blackwell GB10) apart from **
 
 **If you compare topologies:**
 
-- **`speedbench`:** TP=4 Switched used temperature 1 and three seeds, 90 runs in all. One, two and three Sparks used temperature 0 and one run per prompt in each of two starts, with up to 160 tokens per answer.
+- **`speedbench`:** TP=4 Switched used temperature 1 and three seeds, 90 runs in all. TP=4 Switchless Ring has 30 runs. One, two and three Sparks used temperature 0 and one run per prompt in each of two starts, with up to 160 tokens per answer.
+- <a id="speedbench-effort"></a>**`speedbench` and reasoning effort:** all published tables ran with effort 75, so from v0.20.3 on the command is `--effort high`. `speedbench` sends `low` unless told otherwise, inside `chat_template_kwargs`. Up to v0.20.2 the server ignored it there and used 75. Now it counts as 50, which gives other prompts, other answers and other tok/s.
 - **Prefill:** the README divides the length of the prompt by the full time to the first token. The pages for four Sparks give the rate of `sparkDash`, which is a little higher ([why](#how-sparkdash-measures)).
 
 The tables on this page were not measured again for v0.15.0, so each one names its release. They use the [example configuration](../scripts/cluster.conf.example) with no GLP vector, and prefix caching is off (`DS41_PREFIX_PARK=0`) except in the prefix caching table.

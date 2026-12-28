@@ -29,7 +29,7 @@
 //   DS41_OFFLOAD_ROUTER_PRED_GATE4 1 = guess with a 4-bit copy of the routers (ds41_guess_gate.hpp), about 39 MB for all of them,
 //                                  one kernel that picks itself. Default: 0, but 1 at W=2 with DS41_OFFLOAD_ROUTER_PRED=2
 //   DS41_OFFLOAD_ROUTER_PRED_LEARN 1 = add to a guess how far the last guesses for this layer were off, see Correction.
-//                                  Default: 0. Only at W=1 with all scores
+//                                  Default: 1 at W=1. Only there, and only with all scores
 //   DS41_OFFLOAD_DOORBELL_FIRST    see doorbell_first_from() below
 //
 // Reads go in the order W13 of the next layer, its W2, W13 of the layer after. The drive has room for them: in half of
@@ -147,7 +147,7 @@ inline Config resolve_config(int world_size, const char* on, const char* k, cons
         c.max_candidates = static_cast<uint32_t>(k[0] - '0');
     }
     // One node only: there all 384 real scores are in one buffer.
-    c.learn = c.enabled && world_size == 1 && is_one(learn);
+    c.learn = c.enabled && world_size == 1 && (learn == nullptr || learn[0] == '\0' || is_one(learn));
     uint64_t skipped = c.learn ? 0ULL : kDefaultSkip;
     if (skip != nullptr) (void)parse_layer_list(skip, skipped); // "" = skip none
     c.layers     = ((1ULL << (kLastLayer + 1)) - 1ULL) & ~skipped;

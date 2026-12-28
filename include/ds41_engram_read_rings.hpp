@@ -58,11 +58,20 @@ inline bool may_wait_for_experts(size_t done, size_t total, int layer) noexcept 
     return done * kLayers >= total * static_cast<size_t>(layer);
 }
 
+// Keep a damaged reader and its slab alive until close. From then on the
+// caller reads whole batches on the primary ring. A short read can be retried.
+template<class Readers>
+inline bool any_poisoned(const Readers& extra) noexcept {
+    for (const auto& reader : extra) if (reader->is_ring_poisoned()) return true;
+    return false;
+}
+
 class ReadRings {
 public:
     // Opens rings - 1 readers next to the caller's primary one. Fewer is fine: size() reports what is usable.
     void open(const std::string& path, const ReaderOptions& opts, int rings, int world_size) {
         extra_.clear();
+        retired_ = false;
         by_page_ = ds41::tp::uses_nvme_offload(world_size);
         for (int i = 1; i < std::min(rings, kMaxReadRings); ++i) {
             auto r = std::make_unique<RawUringEngramReader>();
@@ -75,8 +84,8 @@ public:
     void set_slowest_batch_sink(std::atomic<uint64_t>* sink) noexcept {
         for (auto& r : extra_) r->set_slowest_batch_sink(sink);
     }
-    int size() const noexcept { return 1 + static_cast<int>(extra_.size()); }
-    bool use_for(size_t rows) const noexcept { return !extra_.empty() && rows >= kReadRingsMinRows; }
+    int size() const noexcept { return retired_ ? 1 : 1 + static_cast<int>(extra_.size()); }
+    bool use_for(size_t rows) const noexcept { return size() > 1 && rows >= kReadRingsMinRows; }
 
     // Reads all tasks. Row raw_idx goes to dst_ptrs[raw_idx], or to dst_base + raw_idx * row_bytes when
     // dst_ptrs is null. On false the destinations are unspecified and must be read again.
@@ -84,17 +93,26 @@ public:
     bool run(RawUringEngramReader& primary, SlabLease& lease, const std::vector<CoalescedPageTask>& tasks,
              uint8_t* const* dst_ptrs, uint8_t* dst_base, size_t dst_rows, uint32_t row_bytes,
              uint32_t gap_pages, Pool& pool, const EngramCoalescingPlan::BatchGate& gate = {}) {
+        if (retired_ || plans_.empty()) return false;
         const size_t rings = plans_.size();
-        for (auto& p : plans_) p.set_batch_gate(gate);
         std::atomic<bool> ok{true};
-        pool.parallel_for(rings, 1u, [&](size_t s, size_t e) {
-            for (size_t i = s; i < e; ++i) {
-                if (!run_one(i, rings, primary, lease, tasks, dst_ptrs, dst_base, dst_rows, row_bytes, gap_pages)) {
-                    ok.store(false, std::memory_order_relaxed);
+        try {
+            for (auto& p : plans_) p.set_batch_gate(gate);
+            pool.parallel_for(rings, 1u, [&](size_t s, size_t e) {
+                for (size_t i = s; i < e; ++i) {
+                    if (!run_one(i, rings, primary, lease, tasks, dst_ptrs, dst_base, dst_rows, row_bytes, gap_pages)) {
+                        ok.store(false, std::memory_order_relaxed);
+                    }
                 }
-            }
-        });
-        return ok.load(std::memory_order_relaxed);
+            });
+        } catch (...) {
+            // HostWorkerPool has joined every slice. No scatter can follow
+            // the retry on the primary reader.
+            ok.store(false, std::memory_order_relaxed);
+        }
+        if (ok.load(std::memory_order_relaxed)) return true;
+        retired_ = any_poisoned(extra_);
+        return false;
     }
 
     // Pages that the last run() has read.
@@ -136,6 +154,7 @@ private:
     std::vector<std::unique_ptr<RawUringEngramReader>> extra_;
     std::vector<EngramCoalescingPlan> plans_;
     bool by_page_ = false;
+    bool retired_ = false;
 };
 
 } // namespace ds41::engram

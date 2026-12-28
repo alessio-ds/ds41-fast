@@ -266,6 +266,8 @@ Measured on four NVIDIA DGX Sparks in a physical switchless 200G RoCE ring (`v0.
 
 ### `sparkDash`, `speedbench`, `RealMark` and Vision (`v0.17.0`, capped 2,200&nbsp;MHz)
 
+All published `speedbench` tables ran with reasoning effort 75: from v0.20.3 on, use `--effort high` to repeat them ([why](benchmarks.md#speedbench-effort)).
+
 | Suite | Result |
 | :--- | :--- |
 | **`sparkDash` concurrent decode** (prose, `T=1.0`, thinking on, 400&nbsp;tok/req) | C8 `215.3` · C16 `296.0` · C32 `403.9` · **C64 `553.2`&nbsp;tok/s** |
@@ -273,5 +275,29 @@ Measured on four NVIDIA DGX Sparks in a physical switchless 200G RoCE ring (`v0.
 | **`speedbench` quick** (`30/30` valid, `2/2` sentinels identical) | **107.5&nbsp;tok/s** geomean (`103.8` median, **115.0&nbsp;ms** TTFT): agentic `123.7`, structured `123.1`, code `121.1`, longctx `106.3`, prose `93.9`, multilingual `90.8`&nbsp;tok/s |
 | **`RealMark` quick** (1 lane, 3 tasks, 77K ctx, thinking off) | **1,779.0 · 98.1% (A)** (`3/3` in `37.30&nbsp;s`, `88.8`&nbsp;tok/s decode, `12,430`&nbsp;tok/s prefill, `0%` think leak) |
 | **Multi-image Vision** (`5 × 1400×1400` PNG, default `DS41_RING4_VISION_ROCE=1`) | **PASS** in `2.95–3.23&nbsp;s` (`2.37×` faster than `6.98&nbsp;s` TCP, `0-ULP` bit-identical) |
+
+### v0.20.3 against v0.20.2
+
+Four Sparks in a cable ring at 2,200&nbsp;MHz, default settings, two starts each, the same text in all 30 answers.
+
+| `speedbench` quick, one chat, `--effort high` | v0.20.2 | v0.20.3 |
+| :--- | ---: | ---: |
+| **All 30 prompts** | 108.9 | **110.5&nbsp;tok/s** (+1.5%) |
+| Prose | 94.7 | 96.1&nbsp;tok/s |
+| Code | 120.9 | 123.3&nbsp;tok/s |
+| Long context | 112.5 | 115.3&nbsp;tok/s |
+| Structured | 123.8 | 125.8&nbsp;tok/s |
+| Multilingual | 94.8 | 96.0&nbsp;tok/s |
+
+The sixth kind, agentic, is counted in the total but not listed: the very first question after a start is unsteady (109 to 149&nbsp;tok/s with the same text). Without the first question, all others together went from 108.0 to 110.0&nbsp;tok/s.
+
+| `sparkDash` | v0.20.2 | v0.20.3 |
+| :--- | ---: | ---: |
+| 4 chats together | 169.6 | 168.3&nbsp;tok/s |
+| 8 chats together | 222.5 | **230.2&nbsp;tok/s** (+3.5%) |
+| First token of a new prompt, 16K tokens | 1.074 | 1.078&nbsp;s |
+| 128K tokens | 7.149 | 7.149&nbsp;s |
+
+With four chats, no clear change was measurable. From 4K to 128K tokens the first token differed by less than 0.5%. No conclusion at 256K: one of the four starts differs from the others.
 
 See [TP=4 Switched](tp4.md#results) and [TP=3](tp3.md#benchmarks) for comparison.

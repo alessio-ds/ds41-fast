@@ -595,6 +595,20 @@ bool Ds41Tp4Runtime::init_tp2_prefill_stream(const ds41::tp2::PrefillBankConfig&
     }
     c.slot_bytes  = banks.slot_bytes;
     c.arbiter     = &tp2_arbiter_;
+    // Decode can also overflow into the stream's own banks, even with no borrowed positions.
+    if (tp2_drive_cells_) c.in_use = [this](bool on) { return tp2_proxy_.lend_staging(on); };
+    if (tp2_drive_cells_ && banks.borrowed_slots > 0u) { // their slots are positions of the ring for misses
+        const uint32_t own = banks.slots_per_bank - banks.borrowed_slots, borrowed = banks.borrowed_slots;
+        c.renew = [this, own, borrowed, seen = ~0ULL](std::vector<ds41::tp2::PrefillStream::Slot>& slots, bool free) mutable {
+            const uint64_t now = tp2_drive_cells_.version();
+            if (now == seen) return false;
+            if (free) {
+                ds41::tp2::renew_stream_slots(tp2_drive_cells_, own, borrowed, slots);
+                seen = now;
+            }
+            return true;
+        };
+    }
     c.file_offset = [this](uint32_t layer, uint16_t e) { return tp2_prefill_ctrl_.expert_file_offset(layer, e); };
     c.wave_done   = [this](uint64_t wave) { return cudaEventQuery(tp2_pf_bank_ev_[wave & 1u]) == cudaSuccess; };
     if (ds41::tp2_wave_lm::env_stream_guess_min() > 0 && // counted by the memory plan, see tp2_guess_bytes()
@@ -1044,7 +1058,8 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     };
     for (uint32_t l = 0u; l < ds41::tp2::kNumLayers; ++l) {
         if (tp2_resident_cuda_ptrs_[l]) {
-            ok = ok && index.add_slab(tp2_resident_cuda_ptrs_[l], caps[l], tp2_pool_backing_.resident_form_compact());
+            ok = ok && index.add_slab(tp2_resident_cuda_ptrs_[l], caps[l] - tp2_pool_backing_.writable_slots(),
+                                      tp2_pool_backing_.resident_form_compact());
         }
         for (const auto& slab : tp2_resident_slabs_[l]) add(slab);
     }
@@ -1055,6 +1070,10 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     }
     add(tp2_staging_slab_);
     for (const auto& slab : tp2_prefill_bank_slabs_) add(slab);
+    if (tp2_drive_cells_) { // read-ahead too: its memory can become that of a resident slot
+        for (const auto& slab : tp2_writable_slabs_) add(slab);
+        add(tp2_probation_slab_);
+    }
     if (!ok) return off("the expert slabs overlap or are misaligned");
 
     const auto encode_all = [&](std::vector<tma::TensorMapBytes>& maps, uint32_t box_bytes, auto swizzle) {

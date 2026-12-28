@@ -39,7 +39,7 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.20.2 has startup protocol revision 27, as v0.20.1.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
+**v0.20.3 has startup protocol revision 28; v0.20.1 and v0.20.2 have 27.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
 
 **Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
 
@@ -57,6 +57,15 @@ scripts/cluster_start.sh --config cluster.conf
 **Launcher scripts:** update the whole `scripts/` directory. `cluster_4x_start.sh`, `cluster_4x_stop.sh`, `cluster_3x_start.sh` and `cluster_3x_stop.sh` still work and call `cluster_start.sh` and `cluster_stop.sh`. The first start after the update reads both Engram tables of each node once to check them ([`DS41_VERIFY_ENGRAM`](tuning.md#1-operational-settings-scriptsclusterconfexample)).
 
 Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update the launcher and `ds41-serve` together on all nodes (`libds41_fast.so` is unchanged).
+
+### Upgrading to v0.20.3
+
+1. Stop all Sparks: `scripts/cluster_stop.sh --config cluster.conf`
+2. On every Spark, replace the server and the library at the paths that `DS41_SERVE_BIN` and `DS41_LIB` name in your `cluster.conf`, also if that is a library in `build-135/`. Without these two lines they are in `~/ds41-run/`.
+3. Renew the whole `scripts/` directory.
+4. Start: `scripts/cluster_start.sh --config cluster.conf`
+
+The packs stay as they are. On one Spark, `ulimit -l` should say `unlimited` ([why](tp1.md#if-the-start-fails)). With thinking on, a valid `reasoning_effort` in `chat_template_kwargs` counts now, unless the field at the top level sets one: `low` goes from 75 to 50, `high` stays at 75.
 
 ### Upgrading to v0.20.1 and v0.20.2
 
@@ -170,7 +179,7 @@ make -B -j1 lib-cuda \
 
 **Deploy:** either install `build-135/libds41_fast.so` over `~/ds41-run/libds41_fast.so` on all nodes, or point `DS41_LIB` in `cluster.conf` at it.
 
-The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR` in `cluster.conf` to the directory whose `libcublasLt.so.13` you want `dlopen` to resolve: `"$CUDA135/targets/sbsa-linux/lib"` (copied to the same path on all nodes) for `13.11.0.59`, or `/usr/local/cuda-13.0/lib64` for `13.1.1.3`. Ensure no `libcublasLt.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
+The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR` in `cluster.conf` to the directory whose `libcublasLt.so.13` you want `dlopen` to resolve. For pictures, put the `libcublas.so.13` of the same version beside it: with two different versions the server can end during a picture or when the picture part is unloaded. One and two Sparks unload it 60&nbsp;s after the last picture by default (`DS41_VISION_IDLE_UNLOAD_SEC`), three and four keep it loaded. The log warns when file names or versions show a difference. A warning does not prevent a crash, so use both files of one version. For copies without version numbers in their names it cannot tell: in one folder they give no warning, in separate folders they may give one although they fit. These folders hold both: `"$CUDA135/targets/sbsa-linux/lib"` (copied to the same path on all nodes) for `13.11.0.59`, or `/usr/local/cuda-13.0/lib64` for `13.1.1.3`. Ensure neither `libcublasLt.so.13` nor `libcublas.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
 
 <a id="2-pin-the-checkpoint-and-pack-all-four-ranks"></a>
 
@@ -260,7 +269,7 @@ The [published TP=4 numbers](tp4.md#results) use the [CUDA 13.5.79 build](#optio
 # Keep the array on one line. Fast-stack flags are now built-in C++/Rust defaults.
 DS41_ENV=(DS41_SPEC_K=5 DS41_ENGRAM_CACHE_MIB=8192 DS41_DRIVER_BURST_CAP_US=12000 DS41_ROCE_QP_TIMEOUT=14)
 # With the CUDA 13.5.79 build, also set these two (same paths on all nodes).
-# DS41_CUDA_LIB_DIR holds libcublasLt 13.11.0.59 or 13.1.1.3 (/usr/local/cuda-13.0/lib64).
+# DS41_CUDA_LIB_DIR holds libcublasLt and libcublas, both 13.11.0.59 or both 13.1.1.3 (/usr/local/cuda-13.0/lib64).
 DS41_CUDA_LIB_DIR=/path/to/cuda-13.5/lib64
 DS41_LIB=/path/to/ds41-fast/build-135/libds41_fast.so
 # Benchmarks only: add DS41_PREFIX_PARK=0 so every prompt is cold.
@@ -343,6 +352,7 @@ A cached prefix is reused only where every recomputed row runs in the same kerne
 
 - **The identical prompt again** reuses the checkpoint at the end of that prompt. Nothing is recomputed.
 - **A text turn of 1 to 1,024 new tokens** continues from its checkpoint (`DS41_PREFIX_MICRO_CONT`, on by default since v0.13.0, with three nodes since v0.20.0), also when the cold run's final chunk has at most 1,024 rows. Its rows run in the kernel class of the cold chunk that covers them.
+- **A thinking chat without tools** leaves the cached prompt at its last token, because `<think>` becomes `</think>`. It continues from right before that token (`DS41_PRE_THINK_CKPT`, on by default except with three nodes). The new tokens follow the rules above and below.
 - **A longer continuation after a checkpoint** needs at least 1,025 rows in every chunk (`DS41_PREFIX_CLASS_MIN_M`, 4,096 before v0.12.0). The cold run's final chunk must be in the same class, and so must the chunks that wrote the cached rows below the hit.
 - **A text prompt that leaves the cached one in its last 2,176 tokens** can continue from a layer-20 checkpoint below that point (`DS41_L20_CKPT=1`, off by default). The rows below it run layers 20 to 39 again in the prefill kernel class, and the rows after it follow the two rules above.
 - **Anything else**, for example a short follow-up turn in a prompt with images, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill. Prefix resume needs `DS41_BATCH_INVARIANT_EXACT=1` (default); with `0`, short follow-up turns are prefilled cold.
@@ -447,6 +457,7 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `echo: true, logprobs: 1` | Prompt scoring on `/v1/completions`: returns the log probability of every prompt token. Non-streaming, `max_tokens` `0` or `1`. A scoring request waits until running generations finish, and new requests queue behind it until it has run |
 | `logprobs` on `/v1/chat/completions` | Not supported: the field is ignored, and the answer has no log probabilities |
 | Turn thinking off | On `/v1/chat/completions`, any of: `reasoning_effort: "none"`, `enable_thinking: false`, `thinking: false`, `thinking: {"type": "disabled"}`. `chat_template_kwargs` takes the last three too, and `thinking_mode: "chat"` |
+| `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or a whole number from 0 to 100. On `/v1/chat/completions` also in `chat_template_kwargs`; the field at the top level wins if both are there. It only counts with thinking on |
 | `temperature` | Zero selects the most likely token. Positive values below 2<sup>−20</sup> are rounded up to 2<sup>−20</sup>. |
 | `top_p`, `top_k`, `min_p` | Served exactly, also together ([order and speed](tuning.md#top_p-top_k-and-min_p)). `/v1/responses` takes only `top_p`. Without `temperature`, it is 1. At `temperature: 0` and for prompt scoring they change nothing. |
 | `frequency_penalty`, `presence_penalty`, `repetition_penalty` on `/v1/chat/completions` | Not supported: the fields are ignored |
@@ -502,7 +513,7 @@ As in the OpenAI API, `instructions`, `tools` and `reasoning` apply to one reque
 - **Input items:** messages with text and (unless `--no-vision` is set) `input_image` data URLs; `reasoning`; `function_call` and `custom_tool_call` with their `*_output` items, whose output may hold text and images. Outputs of parallel calls are put in call order. An output without a matching call is rejected.
 - **Reasoning** is the full trace, as `reasoning_text` content. The server does not write summaries. Reasoning in the history is kept in the prompt on every later turn; a client that drops `content` from the `reasoning` items it sends back loses it, while `previous_response_id` keeps it.
 - **Effort:** `none` turns thinking off; `minimal` and `low` map to 50, `medium`, `high` and `xhigh` to 75, `max` to 100. An integer from 0 to 100 also works. The default is 75.
-- **Tool calls** stream as they are generated. A call cut off by the token limit gets no `done` event, is left out of `output` and is not stored. A malformed call ends the response with `response.failed`. Run a tool only after its `response.output_item.done`.
+- **Tool calls** stream as they are generated. A call cut off by the token limit or by an engine failure gets no `done` event, is left out of `output` and is not stored. A malformed call ends the response with `response.failed`. Run a tool only after its `response.output_item.done`.
 - **`parallel_tool_calls: false`** is enforced: generation stops after the first complete call.
 - **Usage** reports `input_tokens_details.cached_tokens` and `output_tokens_details.reasoning_tokens` (tokens up to and including `</think>`).
 - **`seed`** is accepted as an extension.

@@ -51,7 +51,7 @@ $(BUILD)/test_pack: tests/test_pack.cpp $(BUILD)/host/pack/pack_reader.o $(BUILD
 $(BUILD)/test_engram_uring_host: tests/test_engram_uring_host.cpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_engram_uring_host.cpp -o $@
 
-$(BUILD)/test_engram_read_rings_host: tests/test_engram_read_rings_host.cpp include/ds41_engram_read_rings.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp | $(BUILD)
+$(BUILD)/test_engram_read_rings_host: tests/test_engram_read_rings_host.cpp include/ds41_host_worker_pool.hpp include/ds41_engram_read_rings.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_engram_read_rings_host.cpp -o $@
 
 DRAFT_LANES_DEPS := tests/test_engram_draft_lanes_host.cpp include/ds41_engram_draft_lanes.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_uring.hpp include/ds41_engram_stall_log.hpp include/ds41_config.h
@@ -188,7 +188,7 @@ test-host: $(BUILD)/test_tp3_moe_2wave_host $(BUILD)/test_tp3_vision_roce_host
 
 # TP3 (world_size 3) host tests only; test-host runs them too.
 .PHONY: test-tp3
-test-tp3: $(BUILD)/test_engram_p32k_double_buf_host $(BUILD)/test_tp3_moe_2wave_host $(BUILD)/test_tp3_vision_roce_host $(BUILD)/test_prefill_18k_host $(BUILD)/test_paired_32k_w1w3_host $(BUILD)/test_w2_prefill_host $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_ring_wire_trace_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host $(BUILD)/test_tp3_shard_oracle_host $(BUILD)/test_tp3_rank2_host $(BUILD)/test_tp3_cyclic3_ced_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_ced_engram_hybrid_host $(BUILD)/test_cqsp64_enc_host $(BUILD)/test_ced_tail_layers_host $(BUILD)/test_tp3_split_prefill_host $(BUILD)/test_engram_sp_dedup_host $(BUILD)/test_vision_tp_host $(BUILD)/test_vision_vit_mma_host $(BUILD)/test_vision_async_host $(BUILD)/test_l2pf_windows_host $(BUILD)/test_engram_queue_lookahead_host $(BUILD)/test_l20_ckpt_host $(BUILD)/test_staggered_c4_host $(BUILD)/test_prefix_micro_cont_host $(BUILD)/test_engram_draft_lanes_host
+test-tp3: $(BUILD)/test_engram_p32k_double_buf_host $(BUILD)/test_tp3_moe_2wave_host $(BUILD)/test_tp3_vision_roce_host $(BUILD)/test_prefill_18k_host $(BUILD)/test_paired_32k_w1w3_host $(BUILD)/test_w2_prefill_host $(BUILD)/test_tp_layout_host $(BUILD)/test_ring3_host $(BUILD)/test_ring_wire_trace_host $(BUILD)/test_moe_w2_geom_host $(BUILD)/test_tp3_routing_host $(BUILD)/test_tp3_shard_oracle_host $(BUILD)/test_tp3_rank2_host $(BUILD)/test_tp3_cyclic3_ced_host $(BUILD)/test_scratch_arena_host $(BUILD)/test_ced_engram_hybrid_host $(BUILD)/test_cqsp64_enc_host $(BUILD)/test_ced_tail_layers_host $(BUILD)/test_tp3_split_prefill_host $(BUILD)/test_engram_sp_dedup_host $(BUILD)/test_vision_tp_host $(BUILD)/test_vision_vit_mma_host $(BUILD)/test_vision_async_host $(BUILD)/test_l2pf_windows_host $(BUILD)/test_engram_queue_lookahead_host $(BUILD)/test_l20_ckpt_host $(BUILD)/test_pre_think_ckpt_host $(BUILD)/test_staggered_c4_host $(BUILD)/test_prefix_micro_cont_host $(BUILD)/test_engram_draft_lanes_host
 	./$(BUILD)/test_tp_layout_host
 	./$(BUILD)/test_ring3_host
 	./$(BUILD)/test_tp3_moe_2wave_host
@@ -217,6 +217,7 @@ test-tp3: $(BUILD)/test_engram_p32k_double_buf_host $(BUILD)/test_tp3_moe_2wave_
 	./$(BUILD)/test_l2pf_windows_host
 	./$(BUILD)/test_engram_queue_lookahead_host
 	./$(BUILD)/test_l20_ckpt_host
+	./$(BUILD)/test_pre_think_ckpt_host
 	./$(BUILD)/test_staggered_c4_host
 	./$(BUILD)/test_prefix_micro_cont_host
 	./$(BUILD)/test_engram_draft_lanes_host
@@ -259,6 +260,9 @@ $(BUILD)/test_prefix_micro_cont_host: tests/test_prefix_micro_cont_host.cpp incl
 
 $(BUILD)/test_l20_ckpt_host: tests/test_l20_ckpt_host.cpp include/ds41_l20_ckpt.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_tp_layout.hpp include/ds41_prefill_pingpong.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_l20_ckpt_host.cpp -o $@
+
+$(BUILD)/test_pre_think_ckpt_host: tests/test_pre_think_ckpt_host.cpp include/ds41_pre_think_ckpt.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_limits.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp include/ds41_sync_opt.hpp include/ds41_tp_layout.hpp include/ds41_force_prefill_fast.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_pre_think_ckpt_host.cpp -o $@
 
 $(BUILD)/test_nvme_kv_host: tests/test_nvme_kv_host.cpp include/ds41_nvme_kv_tier.hpp include/ds41_nvme_kv_store.hpp include/ds41_kv_nvme_l2.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_nvme_kv_host.cpp -o $@
@@ -350,9 +354,33 @@ test-host: $(BUILD)/test_c1_tree_cost_v2_host
 $(BUILD)/test_prompt_lookup_host: tests/test_prompt_lookup_host.cpp include/ds41_prompt_lookup.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_prompt_lookup_host.cpp -o $@
 test-host: $(BUILD)/test_prompt_lookup_host
-$(BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp src/engine/14_c_api.cuh include/ds41_edit_copy.hpp include/ds41_kv_layout.hpp include/ds41_fast.h | $(BUILD)
+$(BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp tests/edit_copy_toy.hpp src/engine/14_c_api.cuh include/ds41_edit_copy.hpp include/ds41_kv_layout.hpp include/ds41_fast.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_edit_copy_host.cpp -o $@
 test-host: $(BUILD)/test_edit_copy_host
+
+# The lines of the step that give several chats copied drafts, one file each.
+COPY_STEP_GEN := $(BUILD)/gen/copy_step
+$(COPY_STEP_GEN)/read.inc: src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh tests/extract_methods.py | $(BUILD)
+	@mkdir -p $(@D)
+	python3 -B tests/extract_methods.py --each src/engine/12_step_tp4.cuh $(@D) \
+		slot 'struct SpecDecodeSlot {' \
+		chats 'const bool edit_copy_chats_step =' \
+		may 'sds.offer_copy =' \
+		rule 'const bool lookup_step =' \
+		lookup 'if (!pld_c1_attempted && !sds.used_copy_draft &&' \
+		offer 'if (sds.offer_copy && ' \
+		plan 'const auto plan_rows =' \
+		probe 'if (is_tp2_probe(dec_slots[i])) pruned_ks[i] =' \
+		cut 'if (dec_slots[i].k_slot > 0 &&' \
+		dead 'if (tp2_gov_step && engine->tp2_dynamic_k.dead_rows_cfg().enabled &&' \
+		split 'sds.k_neural =' \
+		trace 'q.neural   ='
+	python3 -B tests/extract_methods.py --each src/engine/14_c_api.cuh $(@D) read 'eng->copy_draft_max_chats ='
+
+COPY_STEP_DEPS := tests/test_copy_step_host.cpp tests/edit_copy_toy.hpp $(COPY_STEP_GEN)/read.inc include/ds41_edit_copy.hpp include/ds41_prompt_lookup.hpp include/ds41_profiled_budget.hpp include/ds41_dspark_adapt_blk.hpp include/ds41_c1_adaptive_depth.hpp include/ds41_request_spec_state.hpp include/ds41_spec.hpp include/ds41_spec_memory.hpp include/ds41_spec_trace.hpp include/ds41_stochastic_sam.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_kv_layout.hpp
+$(BUILD)/test_copy_step_host: $(COPY_STEP_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(COPY_STEP_GEN) $< -o $@
+test-host: $(BUILD)/test_copy_step_host
 
 $(BUILD)/test_draft_end_host: tests/test_draft_end_host.cpp src/engine/12_step_tp4.cuh include/ds41_draft_end.hpp include/ds41_tp2_cold_shield.hpp include/ds41_profiled_budget.hpp include/ds41_tp_layout.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_draft_end_host.cpp -o $@
@@ -730,7 +758,7 @@ $(BUILD)/test_dspark_head_g16_host: tests/test_dspark_head_g16_host.cpp include/
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_dspark_head_g16_host
-DRAFT_VOCAB_HEADERS := include/ds41_draft_vocab.hpp include/ds41_draft_vocab_ids.hpp $(LMHEAD_G16_HEADERS)
+DRAFT_VOCAB_HEADERS := include/ds41_draft_vocab.hpp include/ds41_draft_vocab_ids.hpp include/ds41_dspark_packed_head.hpp include/ds41_startup_agree.hpp include/ds41_z2b_runtime_bridge.cuh include/ds41_z2b_mxfp8.hpp $(LMHEAD_G16_HEADERS)
 $(BUILD)/test_draft_vocab_host: tests/test_draft_vocab_host.cpp $(DRAFT_VOCAB_HEADERS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -750,7 +778,7 @@ CHECKED_TOKENS_GEN := $(BUILD)/gen/checked_tokens
 $(CHECKED_TOKENS_GEN)/checked_tokens_engine.inc: src/engine/12_step_tp4.cuh src/engine/01_request_state.cuh src/engine/06_cluster_mesh.cuh src/runtime/35_slot_state.cuh src/runtime/01_device_primitives.cuh tests/extract_methods.py | $(BUILD)
 	@mkdir -p $(@D)
 	python3 -B tests/extract_methods.py $< $@.tmp 'inline bool check_sampled_row(' 'inline bool draw_masked_locked(' 'inline const float* gather_logits_locked(' \
-		'inline void log_redraw_test(' 'inline bool redraw_test_locked(' 'inline bool check_tokens_locked(' 'inline void clear_checked_paths(' 'inline void add_checked_path(' \
+		'inline void log_redraw_test(' 'inline bool filter_test_locked(' 'inline bool redraw_test_locked(' 'inline bool check_tokens_locked(' 'inline void clear_checked_paths(' 'inline void add_checked_path(' \
 		'inline bool check_first_token_locked('
 	python3 -B tests/extract_methods.py src/engine/01_request_state.cuh $(@D)/checked_tokens_request.inc 'bool checks_tokens() const'
 	python3 -B tests/extract_methods.py src/runtime/01_device_primitives.cuh $(@D)/checked_tokens_cuda.inc \
@@ -1054,6 +1082,13 @@ TP2_HOST_BINS := \
 	$(BUILD)/test_tp2_prefill_waves_host \
 	$(BUILD)/test_tp2_prefill_stream_host \
 	$(BUILD)/test_tp2_expert_cache_host \
+	$(BUILD)/test_tp1_rotate_model_host \
+	$(BUILD)/test_tp1_rotate_model_211_host \
+	$(BUILD)/test_tp1_rotate_model_122_host \
+	$(BUILD)/test_tp1_rotate_model_222_host \
+	$(BUILD)/test_block_judge_host \
+	$(BUILD)/test_tp1_drive_cells_host \
+	$(BUILD)/test_tp1_rotate_proxy_host \
 	$(BUILD)/test_tp2_dynamic_k_host
 
 # Next-layer expert predictor, for both offload worlds. In the W=1 suite, where the predictor is on by default.
@@ -1147,6 +1182,25 @@ $(BUILD)/test_tp2_prefill_stream_host: tests/test_tp2_prefill_stream_host.cpp $(
 $(BUILD)/test_tp2_prefill_waves_host: tests/test_tp2_prefill_waves_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_one_w2.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_tp2_prefill_tma.hpp include/ds41_tp2_compact_slot.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_tp2_prefill_wave_lm.cuh include/ds41_tp2_prefill_stream.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_expert_cache.hpp include/ds41_tp2_split_moe.cuh include/ds41_tp2_doorbell_abi.hpp include/ds41_prefix_resume.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
+$(BUILD)/test_tp1_rotate_model_host: tests/test_tp1_rotate_model_host.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+# The same model with more drive-writable slots, normal slots and read-ahead positions per layer.
+$(BUILD)/test_tp1_rotate_model_211_host: MODEL_SIZE = -DMODEL_D=2 -DMODEL_C=1 -DMODEL_A=1
+$(BUILD)/test_tp1_rotate_model_122_host: MODEL_SIZE = -DMODEL_D=1 -DMODEL_C=2 -DMODEL_A=2
+$(BUILD)/test_tp1_rotate_model_222_host: MODEL_SIZE = -DMODEL_D=2 -DMODEL_C=2 -DMODEL_A=2
+$(BUILD)/test_tp1_rotate_model_211_host $(BUILD)/test_tp1_rotate_model_122_host $(BUILD)/test_tp1_rotate_model_222_host: tests/test_tp1_rotate_model_host.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(MODEL_SIZE) $< -o $@
+
+$(BUILD)/test_tp1_rotate_proxy_host: tests/test_tp1_rotate_proxy_host.cpp tests/tp2_sim_pool.hpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_tp2_compact_slot.hpp include/ds41_tp2_experts_format.hpp include/ds41_tp1_drive_cells.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_cross_layer_lookahead.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_nvme_router_pred.hpp include/ds41_tp2_split_moe.cuh include/ds41_tp4_runtime.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
+
+$(BUILD)/test_tp1_drive_cells_host: tests/test_tp1_drive_cells_host.cpp include/ds41_tp1_drive_cells.hpp include/ds41_tp2_expert_cache.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I. $< -o $@
+
+$(BUILD)/test_block_judge_host: tests/test_block_judge_host.cpp tests/block_judge.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I. $< -o $@
+
 $(BUILD)/test_tp2_expert_cache_host: tests/test_tp2_expert_cache_host.cpp include/ds41_tp2_expert_cache.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -1230,12 +1284,13 @@ test-host: $(BUILD)/test_decode_ar_wo_host $(BUILD)/test_prefill_17k_host $(BUIL
 test-host: $(BUILD)/test_c1_ttft_nonmoe_host $(BUILD)/test_prefill_xray_host
 test-host: $(BUILD)/test_c1_decode_host $(BUILD)/test_prefill_overlap_host
 test-host: $(BUILD)/test_dsbody_host $(BUILD)/test_packed_only_kv_host $(BUILD)/test_b2_adapter_host $(BUILD)/test_dual_mb_w2_host $(BUILD)/test_longctx_shared_idx_host
-test-host: $(BUILD)/test_prefix_resume_host $(BUILD)/test_prefix_cancel_park_host $(BUILD)/test_reuse_cost_host $(BUILD)/test_prefix_split_host $(BUILD)/test_prefix_share_host $(BUILD)/test_prefix_inflight_host $(BUILD)/test_prefix_gate_host $(BUILD)/test_prefix_micro_cont_host $(BUILD)/test_l20_ckpt_host $(BUILD)/test_prefill_thresholds_host $(BUILD)/test_prefix_image_host
+test-host: $(BUILD)/test_prefix_resume_host $(BUILD)/test_prefix_cancel_park_host $(BUILD)/test_reuse_cost_host $(BUILD)/test_prefix_split_host $(BUILD)/test_prefix_share_host $(BUILD)/test_prefix_inflight_host $(BUILD)/test_prefix_gate_host $(BUILD)/test_prefix_micro_cont_host $(BUILD)/test_l20_ckpt_host $(BUILD)/test_pre_think_ckpt_host $(BUILD)/test_prefill_thresholds_host $(BUILD)/test_prefix_image_host
 test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark_adapt_blk_host $(BUILD)/test_pack $(BUILD)/test_engram_uring_host $(BUILD)/test_engram_read_rings_host $(BUILD)/test_engram_hot_cache $(BUILD)/test_glp_and_embed_host $(BUILD)/test_startup_agree_host $(BUILD)/test_spec_oracle_host $(BUILD)/test_roce_bf16ag_exact $(BUILD)/test_spec_and_park $(BUILD)/test_gpu_direct_ring_host $(BUILD)/test_direct_graph_host $(BUILD)/test_sp_prefill_exact_host $(BUILD)/test_block_verify_exact $(BUILD)/test_batch_prefill_host $(BUILD)/test_prefill_sam_host $(BUILD)/test_spec_fork_exact $(BUILD)/test_kv_nvme_l2_host $(BUILD)/test_spec_memory_host $(BUILD)/test_z2b_mxfp8_host $(BUILD)/test_prefill_pingpong_host $(BUILD)/test_fp4_e2m1_midpoints_host $(BUILD)/test_c1_dinkelbach_host $(BUILD)/test_stochastic_sam_host $(BUILD)/test_cdfp16_rs_host $(BUILD)/test_tage_ras_host $(BUILD)/test_hfd_fastweights_host $(BUILD)/test_cqsp64_enc_host $(BUILD)/test_cdfp16_roce_wire_host $(BUILD)/test_ot_fork_and_smdp_host $(BUILD)/test_pb_cert_bv_host $(BUILD)/test_lossless_invariants_host $(BUILD)/test_wormhole_roce_host $(BUILD)/test_cyclic4_ced_host $(BUILD)/test_causal_refiner_host $(BUILD)/test_straggler_sync_host $(BUILD)/test_profiled_budget_host $(BUILD)/test_w2_direct_mr_host $(BUILD)/test_wave1_clairvoyant_host $(BUILD)/test_lpt_moe_host $(BUILD)/test_csa2_indexer_host $(BUILD)/test_asym_bayes_host $(BUILD)/test_tma_policy_host $(BUILD)/test_direct_mr_cdfp16_host $(BUILD)/test_decode_latency_host $(BUILD)/test_f2_tree_host $(BUILD)/test_ced_tail_layers_host $(BUILD)/test_multiuser_host $(BUILD)/test_attn_swa_host $(BUILD)/test_binv_roush_host $(BUILD)/test_mhc_host $(BUILD)/test_mhc_side_stream_host $(BUILD)/test_mhc_sharded_host $(BUILD)/test_oddm_host $(BUILD)/test_cert_head_host $(BUILD)/test_dspark_body_host $(BUILD)/test_direct_mr_lpt_host $(BUILD)/test_ced_engram_hybrid_host $(BUILD)/test_sparse_ot_fork_host $(BUILD)/test_graph_snap_host $(BUILD)/test_pbcert_reqstate_host $(BUILD)/test_propcal_qmix_host $(BUILD)/test_moe_tma_policy_host $(BUILD)/test_cqsp64_policy_host $(BUILD)/test_res16_adapter_host $(BUILD)/test_ced_engram_host $(BUILD)/test_c16_cliff_host $(BUILD)/test_dspark_diet_host $(BUILD)/test_mode4_w2_agb_host $(BUILD)/test_prefill_mhc_host $(BUILD)/test_l2pf_router_host $(BUILD)/test_pf4k_odd_host $(BUILD)/test_tree_trc2_r16b_host $(BUILD)/test_toprace_wpr2_host $(BUILD)/test_w2_prefill_host $(BUILD)/test_ced_tail_host $(BUILD)/test_prefill_opt_host $(BUILD)/test_w1w3_engram_host $(BUILD)/test_oco_sam_hfd_host $(BUILD)/test_trc2_microcal_host $(BUILD)/test_moe_tetris_host $(BUILD)/test_decode_z2b_moe_host $(BUILD)/test_predraft_ctrl_host $(BUILD)/test_ytree_cont_host $(BUILD)/test_corpus_suffix_host $(BUILD)/test_longctx_renewal_tree_host $(BUILD)/test_parallel_rsag_host $(BUILD)/test_joint_survival_host $(BUILD)/test_split_overlap_qgrp_host $(BUILD)/test_pdl_moe_redasync_host $(BUILD)/test_rescue_zerounpack_host $(BUILD)/test_prefill_work_split_host $(BUILD)/test_c4c16_draft_graph_host $(BUILD)/libds41_mock.$(SHLIB_EXT)
 	./$(BUILD)/test_shortlist_cdfp16_host
 	./$(BUILD)/test_conc_unify_host
 	python3 -B tests/test_doc_links_host.py
 	sh tests/no_dev_switches.sh
+	bash tests/test_drive_memlock.sh
 	./$(BUILD)/test_tp_layout_host
 	@for bin in $(TP1_HOST_BINS) $(TP2_HOST_BINS); do echo "==> $$bin"; "$$bin" || exit 1; done
 	./$(BUILD)/test_ring3_host
@@ -1284,6 +1339,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark
 	./$(BUILD)/test_prefix_gate_host
 	./$(BUILD)/test_prefix_micro_cont_host
 	./$(BUILD)/test_l20_ckpt_host
+	./$(BUILD)/test_pre_think_ckpt_host
 	./$(BUILD)/test_prefill_slice_host
 	./$(BUILD)/test_prefill_srtf_host
 	./$(BUILD)/test_staggered_c4_host
@@ -1305,6 +1361,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_superbatch_host $(BUILD)/test_dspark
 	./$(BUILD)/test_c1_tree_cost_v2_host
 	./$(BUILD)/test_prompt_lookup_host
 	./$(BUILD)/test_edit_copy_host
+	./$(BUILD)/test_copy_step_host
 	./$(BUILD)/test_draft_end_host
 	./$(BUILD)/test_spec_trace_host
 	./$(BUILD)/test_c1_adaptive_depth_host
@@ -1585,6 +1642,9 @@ $(ASAN_BUILD)/test_prefix_micro_cont_host: tests/test_prefix_micro_cont_host.cpp
 $(ASAN_BUILD)/test_l20_ckpt_host: tests/test_l20_ckpt_host.cpp include/ds41_l20_ckpt.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_tp_layout.hpp include/ds41_prefill_pingpong.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_l20_ckpt_host.cpp -o $@
 
+$(ASAN_BUILD)/test_pre_think_ckpt_host: tests/test_pre_think_ckpt_host.cpp include/ds41_pre_think_ckpt.hpp include/ds41_prefix_resume.hpp include/ds41_prefix_limits.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp include/ds41_sync_opt.hpp include/ds41_tp_layout.hpp include/ds41_force_prefill_fast.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_pre_think_ckpt_host.cpp -o $@
+
 $(ASAN_BUILD)/test_nvme_kv_host: tests/test_nvme_kv_host.cpp include/ds41_nvme_kv_tier.hpp include/ds41_nvme_kv_store.hpp include/ds41_kv_nvme_l2.hpp include/ds41_prefix_resume.hpp include/ds41_force_prefill_fast.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_nvme_kv_host.cpp -o $@
 
@@ -1655,8 +1715,11 @@ $(ASAN_BUILD)/test_dspark_adapt_blk_host: tests/test_dspark_adapt_blk_host.cpp t
 
 $(ASAN_BUILD)/test_prompt_lookup_host: tests/test_prompt_lookup_host.cpp include/ds41_prompt_lookup.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_prompt_lookup_host.cpp -o $@
-$(ASAN_BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp src/engine/14_c_api.cuh include/ds41_edit_copy.hpp include/ds41_kv_layout.hpp include/ds41_fast.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp tests/edit_copy_toy.hpp src/engine/14_c_api.cuh include/ds41_edit_copy.hpp include/ds41_kv_layout.hpp include/ds41_fast.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_edit_copy_host.cpp -o $@
+
+$(ASAN_BUILD)/test_copy_step_host: $(COPY_STEP_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -I$(COPY_STEP_GEN) $< -o $@
 
 $(ASAN_BUILD)/test_c1_adaptive_depth_host: tests/test_c1_adaptive_depth_host.cpp include/ds41_c1_adaptive_depth.hpp include/ds41_c1_opt_tree.hpp include/ds41_c1_decode.hpp include/ds41_tp3_cost_scale.hpp include/ds41_prompt_lookup.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_block_verify.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_c1_adaptive_depth_host.cpp -o $@
@@ -1864,6 +1927,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_prefix_gate_host \
 	$(ASAN_BUILD)/test_prefix_micro_cont_host \
 	$(ASAN_BUILD)/test_l20_ckpt_host \
+	$(ASAN_BUILD)/test_pre_think_ckpt_host \
 	$(ASAN_BUILD)/test_prefix_image_host \
 	$(ASAN_BUILD)/test_nvme_kv_host \
 	$(ASAN_BUILD)/test_spec_and_park \
@@ -1889,6 +1953,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_c1_tree_cost_v2_host \
 	$(ASAN_BUILD)/test_prompt_lookup_host \
 	$(ASAN_BUILD)/test_edit_copy_host \
+	$(ASAN_BUILD)/test_copy_step_host \
 	$(ASAN_BUILD)/test_dspark_adapt_blk_host \
 	$(ASAN_BUILD)/test_c1_adaptive_depth_host \
 	$(ASAN_BUILD)/test_w4_wpr_dualconf_host \
@@ -2210,9 +2275,18 @@ $(BUILD)/test_mhc_sharded_gpu: tests/test_mhc_sharded_gpu.cu tests/mhc_gpu_fixtu
 test-mhc-sharded-gpu: $(BUILD)/test_mhc_sharded_gpu
 	./$<
 
+# The drive writes over blocks that the GPU wrote before (DS41_TP1_ROTATE_SLOTS). One Spark with the experts file of one rank,
+# which is only read, 11 GB of free memory, no model. DRIVE_OVER_GPU_ARGS="--seconds 240".
+.PHONY: test-drive-over-gpu-write-gpu
+$(BUILD)/test_drive_over_gpu_write_gpu: tests/test_drive_over_gpu_write_gpu.cu tests/block_judge.hpp $(BUILD)/tp2_expert_offload.o $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< $(BUILD)/tp2_expert_offload.o -lcuda -lpthread -ldl -o $@
+
+test-drive-over-gpu-write-gpu: $(BUILD)/test_drive_over_gpu_write_gpu
+	./$(BUILD)/test_drive_over_gpu_write_gpu $(DRIVE_OVER_GPU_ARGS)
+
 .PHONY: test-early-work-gpu
-$(BUILD)/test_early_work_gpu: tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o $(LIB_CUDA_HDRS) | $(BUILD)
-	$(NVCC) $(NVCC_FLAGS) tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o src/pack_vmm_loader.cpp src/ds41_glp.cpp -lcuda -lpthread -ldl -o $@
+$(BUILD)/test_early_work_gpu: tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) tests/test_early_work_gpu.cu $(BUILD)/ds41_tp4_runtime.o $(BUILD)/ds41_page_kinds.o $(BUILD)/tp2_expert_offload.o $(BUILD)/gb10_display_carveout.o src/pack_vmm_loader.cpp src/ds41_glp.cpp -lcuda -lpthread -ldl -o $@
 
 # EARLY_WORK_PACK: a rank 0 pack with DSpark weights.
 test-early-work-gpu: $(BUILD)/test_early_work_gpu

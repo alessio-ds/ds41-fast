@@ -57,6 +57,7 @@
 #include "ds41_kv_layout.hpp"
 #include "ds41_kv_vmm.hpp"
 #include "ds41_l20_ckpt.hpp"
+#include "ds41_pre_think_ckpt.hpp"
 #include "ds41_l2pf_windows.hpp"
 #include "ds41_dspark_wait_l2pf.hpp"
 #include "ds41_lmhead_g16_rt.hpp"
@@ -103,6 +104,7 @@
 #include "ds41_tp2_cross_layer_lookahead.hpp"
 #include "ds41_tp2_dynamic_k.hpp"
 #include "ds41_tp2_expert_cache.hpp"
+#include "ds41_tp1_drive_cells.hpp"
 #include "ds41_tp2_one_w2.hpp"
 #include "ds41_tp_policy.hpp"
 #include "ds41_tp2_prefill_tma.hpp"
@@ -169,6 +171,10 @@ std::vector<Row> table() {
         {"DS41_PREFIX_INFLIGHT_SHARE", "1", kOn, [] { return b(ds41::prefix_resume::inflight_share_enabled_from_env()); }},
         {"DS41_PREFIX_MICRO_CONT", "1", kOn, [] { return b(ds41::prefix_resume::micro_cont_enabled_from_env()); }},
         {"DS41_PREFIX_PASS_COST", "1", kOn, [] { return b(ds41::reuse_cost::enabled_from_env()); }},
+        {"DS41_PRE_THINK_CKPT", "1", kOn, [] {
+            using ds41::pre_think_ckpt::enabled_from_env;
+            // Not with three nodes.
+            return enabled_from_env(3) ? std::string("other") : b(enabled_from_env(1) && enabled_from_env(2) && enabled_from_env(4)); }},
         {"DS41_L20_CKPT", "0", kOptIn, [] { return b(ds41::l20_ckpt::enabled_from_env()); }},
         {"DS41_L20_CKPT_STEP", "2048", kValue, [] { return n(ds41::l20_ckpt::step_from_env()); }},
         {"DS41_L20_CKPT_MIB", "512", kValue, [] { return n(static_cast<long long>(ds41::l20_ckpt::budget_from_env() >> 20)); }},
@@ -346,6 +352,10 @@ std::vector<Row> table() {
         {"DS41_SYNC_BATCH_PREFIX_SAMPLE", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_batch_prefix_sample()); }},
         {"DS41_DECODE_BLOCKING_SYNC", "0", kOptIn, [] { return b(ds41::sync_opt::env_decode_blocking_sync()); }},
         {"DS41_JSON_SCHEMA", "0", kOptIn, {}, "front/src/json_schema.rs", "std::env::var(\"DS41_JSON_SCHEMA\").ok().as_deref() == Some(\"1\")"},
+        {"DS41_FILTER_SHORTLIST", "1", kOn, [] {
+             using ds41::grammar::env_filter_short_list;
+             // Not with three nodes.
+             return env_filter_short_list(3) ? std::string("other") : b(env_filter_short_list(1) && env_filter_short_list(2) && env_filter_short_list(4)); }},
         {"DS41_MHC_SIDE_STREAM_PREFILL", "0", kOptIn, [] {
             return b(ds41::mhc_behind_ar::parse_mhc_side_stream_prefill(std::getenv("DS41_MHC_SIDE_STREAM_PREFILL"))); }},
         {"DS41_C1_TREE_COST_V2", "1", kOn, [] { return b(ds41::c1::TreeCostV2Config::from_env().enabled); }},
@@ -385,6 +395,8 @@ std::vector<Row> table() {
              constexpr int k = ds41::kv_layout::kMaxCopyK;
              return b(Config::from_env(1).max_k == k && Config::from_env(2).max_k == k &&
                       Config::from_env(3).max_k == k && Config::from_env(4).max_k == k); }},
+        {"DS41_EDIT_COPY_CHATS", "0", kOptIn, [] { return n(ds41::edit_copy::Config::from_env(4).max_chats); }},
+        {"DS41_COPY_DRAFT_CHATS", "0", kOptIn, {}, "src/engine/09_engine_state.cuh", "int copy_draft_max_chats = 0;"},
         {"DS41_C1_PLD_MAX_K", "8", kValue, [] {
              using ds41::c1::C1AdaptConfig; // at two nodes only; one, three and four keep the depth of the drafter
              return C1AdaptConfig::from_env(1).pld_max_k == 0 && C1AdaptConfig::from_env(3).pld_max_k == 0 &&
@@ -425,11 +437,11 @@ std::vector<Row> table() {
             // One node; 3 at two.
             using ds41::router_pred::config_from_env;
             return config_from_env(2).max_candidates == 3u ? n(int(config_from_env(1).max_candidates)) : std::string("other"); }},
-        {"DS41_OFFLOAD_ROUTER_PRED_SKIP", "0-1,15-16", kValue, [] {
+        {"DS41_OFFLOAD_ROUTER_PRED_SKIP", "none", kValue, [] {
             const auto c = ds41::router_pred::config_from_env(1);
             std::string skipped;
             for (int l = 0; l <= ds41::router_pred::kLastLayer; ++l) if (!c.predicts(l, 1)) skipped += n(l) + " ";
-            return skipped == "0 1 15 16 " ? std::string("0-1,15-16") : skipped; }},
+            return skipped.empty() ? std::string("none") : skipped; }},
         {"DS41_OFFLOAD_ROUTER_PRED_REACH", "1", kValue, [] {
             return n(ds41::router_pred::config_from_env(1).two_layers ? 2 : 1); }},
         {"DS41_OFFLOAD_ROUTER_PRED_W2", "1", kOn, [] {
@@ -443,7 +455,10 @@ std::vector<Row> table() {
             // On at two nodes.
             const auto on = [](int w) { return ds41::router_pred::config_from_env(w).gate4; };
             return on(2) ? b(on(1)) : std::string("off at two nodes"); }},
-        {"DS41_OFFLOAD_ROUTER_PRED_LEARN", "0", kOptIn, [] { return b(ds41::router_pred::config_from_env(1).learn); }},
+        {"DS41_OFFLOAD_ROUTER_PRED_LEARN", "1", kOn, [] {
+            // On at one node only.
+            const auto on = [](int w) { return ds41::router_pred::config_from_env(w).learn; };
+            return on(2) || on(3) || on(4) ? "other" : b(on(1)); }},
         {"DS41_OFFLOAD_DOORBELL_FIRST", "1", kOn, [] {
             // On at one node only.
             const auto on = [](int w) { return ds41::router_pred::doorbell_first_from(w, std::getenv("DS41_OFFLOAD_DOORBELL_FIRST")); };
@@ -482,7 +497,8 @@ std::vector<Row> table() {
         {"DS41_DSPARK_MK_L2_KEEP_MIB", "20", kOn, {}, "include/ds41_dspark_fast_body.cuh", "inline constexpr int kDefaultMkL2KeepMib = 20;"},
         {"DS41_DRAFT_VOCAB", "1", kOn, [] {
             using ds41::draft_vocab::env_mode; using ds41::draft_vocab::Mode;
-            return env_mode(3) != Mode::Off || env_mode(4) != Mode::Off ? std::string("other") : b(env_mode(1) == Mode::On && env_mode(2) == Mode::On); }},
+            // Not with three nodes.
+            return env_mode(3) != Mode::Off ? std::string("other") : b(env_mode(1) == Mode::On && env_mode(2) == Mode::On && env_mode(4) == Mode::On); }},
         {"DS41_TP2_COMPACT_SLOTS", "1", kOn, {}, "src/runtime/22_init_lifecycle.cuh", "!env_flag_default_on(\"DS41_TP2_COMPACT_SLOTS\")"},
         {"DS41_TP2_PREFILL_TMA", "1", kOn, [] {
              return b(ds41::tp2_prefill_tma::enabled_for(1152) && ds41::tp2_prefill_tma::enabled_for(2304));
@@ -547,6 +563,12 @@ std::vector<Row> table() {
         {"DS41_TP2_EARLY_PROMOTE", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", ": world_size == 1;"}, // off at two nodes
         {"DS41_TP2_PROMO_STREAM", "1", kOn, [] { return up_to_two_nodes([](int w) { return ds41::tp2_split_moe::promo_stream_on(true, w, std::getenv("DS41_TP2_PROMO_STREAM")); }); }},
         {"DS41_TP2_COLD_BESIDE", "1", kOn, [] { return up_to_two_nodes([](int w) { return ds41::tp2_split_moe::cold_beside_on(true, w, std::getenv("DS41_TP2_COLD_BESIDE")); }); }},
+        {"DS41_TP1_ROTATE_SLOTS", "8", kOn, [] {
+             // At one node only.
+             const auto slots = [](int w) { return ds41::tp2::rotate_slots_from_env(w, std::getenv("DS41_TP1_ROTATE_SLOTS")); };
+             return slots(2) != 0u || slots(4) != 0u ? std::string("other") : n(slots(1));
+         }},
+        {"DS41_TP1_ROTATE_BEHIND_MIB", "0", kOptIn, [] { return n(ds41::tp2::rotate_behind_from_env(std::getenv("DS41_TP1_ROTATE_BEHIND_MIB")) >> 20); }},
         {"DS41_TP2_ENGRAM_IN_WAIT", "2", kOn, [] {
              // On at one node only.
              const auto level = [](int w) { return ds41::early_work::engram_in_wait_level(w, ds41::early_work::kAll, std::getenv("DS41_TP2_ENGRAM_IN_WAIT")); };

@@ -1168,6 +1168,38 @@ inline bool checkpoint_slot_apply_and_vote_locked(
     return true;
 }
 
+inline bool need_ckpt0_for_pre_think_locked(const ds41_engine_t* engine, const ActiveReq& r) noexcept {
+    return engine->pre_think_ckpt_enabled &&
+           ds41::pre_think_ckpt::eligible_prompt(
+               r.prompt.data(), r.prompt.size(), engine->parked_mgr.min_prefix_tokens());
+}
+
+// Register continuation-only pre-<think> checkpoint {2, P - 1} alongside {0, P} when ckpt 0
+// carries a valid PreThinkCarryDelta and (P - 1) reaches min_prefix_tokens.
+inline void maybe_append_pre_think_ckpt_locked(
+    const ds41_engine_t* engine,
+    int32_t slot,
+    int32_t cur_seq,
+    std::vector<ds41::ParkedSlotPrefixManager::CheckpointEntry>& ckpts
+) {
+    if (!engine->pre_think_ckpt_enabled || slot < 0 ||
+        static_cast<size_t>(slot) >= engine->slot_checkpoints.size()) {
+        return;
+    }
+    const auto& ck0 = engine->slot_checkpoints[static_cast<size_t>(slot)][0];
+    const int32_t pre_len = ck0.seq_len - 1;
+    if (pre_len < engine->parked_mgr.min_prefix_tokens() || pre_len > cur_seq) return;
+    if (!ck0.pre_think_valid_for(pre_len)) return;
+    bool has_ckpt0 = false;
+    for (const auto& e : ckpts) {
+        if (e.ckpt_id == ds41::ParkedSlotPrefixManager::kCkptPreThink) return;
+        if (e.ckpt_id == 0 && e.seq_len == ck0.seq_len) has_ckpt0 = true;
+    }
+    if (!has_ckpt0) return;
+    ckpts.push_back({ds41::ParkedSlotPrefixManager::kCkptPreThink, pre_len});
+    if (engine->cfg.rank == 0) std::fprintf(stderr, "[ds41_engine] pre_think_ckpt slot=%d stored at %d\n", slot, pre_len);
+}
+
 inline bool checkpoint_slot_lockstep_locked(
     ds41_engine_t* engine,
     int32_t slot_id,
@@ -1177,7 +1209,7 @@ inline bool checkpoint_slot_lockstep_locked(
     if (fatal_out) *fatal_out = false;
     if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) return false;
     if (slot_id < 0 || static_cast<size_t>(slot_id) >= engine->slot_checkpoints.size()) return false;
-    if (ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) return false;
+    if (ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxStoredCheckpoints) return false;
     if (!flush_pending_async_checkpoint_locked(engine)) {
         abort_cluster_fatal_locked(engine);
         if (fatal_out) *fatal_out = true;
@@ -1223,10 +1255,18 @@ inline bool apply_consuming_adopt_locked(
                      engine->cfg.rank, slot_id, new_len);
         return false;
     }
+    const bool is_pre_think = ds41::pre_think_ckpt::is_pre_think_ckpt(ckpt_id);
+    const int32_t store_id = ds41::pre_think_ckpt::storage_ckpt_id(ckpt_id);
+    if (store_id < 0 || store_id >= ds41::ParkedSlotPrefixManager::kMaxStoredCheckpoints) return false;
     if (!nvme_kv_cancel_and_check_fence_locked(engine, slot_id)) return false;
-    const auto& snap = engine->slot_checkpoints[static_cast<size_t>(slot_id)][static_cast<size_t>(ckpt_id)];
+    const auto& snap = engine->slot_checkpoints[static_cast<size_t>(slot_id)][static_cast<size_t>(store_id)];
+    if (is_pre_think && (!engine->pre_think_ckpt_enabled || !snap.pre_think_valid_for(new_len))) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u consuming adopt(slot=%d, ckpt=%d, len=%d) refused: invalid pre-think snapshot\n",
+                     engine->cfg.rank, slot_id, ckpt_id, new_len);
+        return false;
+    }
     std::string rerr;
-    if (!engine->tp4_runtime.restore_slot_state(slot_id, snap, &rerr)) {
+    if (!engine->tp4_runtime.restore_slot_state(slot_id, snap, &rerr, is_pre_think ? new_len : 0)) {
         std::fprintf(stderr, "[ds41_engine] rank=%u restore_slot_state(slot=%d, ckpt=%d) failed: %s\n",
                      engine->cfg.rank, slot_id, ckpt_id, rerr.c_str());
         return false;
@@ -1244,7 +1284,7 @@ inline bool apply_consuming_adopt_locked(
     }
     // Drop any checkpoint beyond `new_len` AND immediately invalidate any `resident_in_place`
     // checkpoint on this slot since subsequent decode steps will mutate GPU buffers in-place!
-    for (int c = 0; c < ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot; ++c) {
+    for (int c = 0; c < ds41::ParkedSlotPrefixManager::kMaxStoredCheckpoints; ++c) {
         auto& ck = engine->slot_checkpoints[static_cast<size_t>(slot_id)][static_cast<size_t>(c)];
         if (ck.seq_len > new_len || ck.resident_in_place) {
             ck.invalidate();
@@ -2287,20 +2327,28 @@ inline bool apply_prefix_share_locked(
         ckpt_id < 0 || ckpt_id >= ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot) {
         return false;
     }
+    const bool is_pre_think = ds41::pre_think_ckpt::is_pre_think_ckpt(ckpt_id);
+    const int32_t store_id = ds41::pre_think_ckpt::storage_ckpt_id(ckpt_id);
+    if (store_id < 0 || store_id >= ds41::ParkedSlotPrefixManager::kMaxStoredCheckpoints) return false;
     if (engine->tp4_runtime.slot_state_faulted(donor_slot)) return false; // votes "no" (quarantine)
-    const auto& snap = engine->slot_checkpoints[static_cast<size_t>(donor_slot)][static_cast<size_t>(ckpt_id)];
-    if (!ds41::prefix_resume::share_snapshot_eligible(snap.valid(), snap.resident_in_place, snap.seq_len, hit_len)) {
+    const auto& snap = engine->slot_checkpoints[static_cast<size_t>(donor_slot)][static_cast<size_t>(store_id)];
+    if (!ds41::pre_think_ckpt::share_snapshot_eligible(
+            snap.valid(), snap.resident_in_place, snap.seq_len, ckpt_id, hit_len,
+            engine->pre_think_ckpt_enabled, snap.pre_think_valid_for(hit_len))) {
         return false;
     }
     const auto& dhist = engine->slot_history[static_cast<size_t>(donor_slot)];
     if (dhist.size() < static_cast<size_t>(hit_len)) return false;
-    if (!engine->tp4_runtime.kv_pool().clone_prefix_pages(child_slot, donor_slot, hit_len, snap.comp_len.data())) {
+    const auto target_comp = is_pre_think
+        ? ds41::pre_think_ckpt::comp_lens_for_seq_len(hit_len)
+        : snap.comp_len;
+    if (!engine->tp4_runtime.kv_pool().clone_prefix_pages(child_slot, donor_slot, hit_len, target_comp.data())) {
         std::fprintf(stderr, "[ds41_engine] rank=%u clone_prefix_pages(child=%d, donor=%d, len=%d) failed\n",
                      engine->cfg.rank, child_slot, donor_slot, hit_len);
         return false;
     }
     std::string rerr;
-    if (!engine->tp4_runtime.restore_slot_state(child_slot, snap, &rerr)) {
+    if (!engine->tp4_runtime.restore_slot_state(child_slot, snap, &rerr, is_pre_think ? hit_len : 0)) {
         std::fprintf(stderr, "[ds41_engine] rank=%u share restore_slot_state(child=%d, donor=%d, ckpt=%d) failed: %s\n",
                      engine->cfg.rank, child_slot, donor_slot, ckpt_id, rerr.c_str());
         return false;

@@ -239,6 +239,7 @@ struct ds41_engine_t {
     ds41::gumbel_top8::C1BayesRenewalTreeController c1_bayes_tree_ctrl{}; // causal EMA lambda_ema + online-calibrated latency curve
     ds41::ytree_p28a::YTreeForkContConfig ytree_fork_cont_cfg{}; // DS41_YTREE_FORK_CONT (default 1 = ON; L_fork = 1..3)
     bool copy_draft_enabled = true;  // Task C1: DS41_COPY_DRAFT (default 1)
+    int copy_draft_max_chats = 0;    // DS41_COPY_DRAFT_CHATS (default 0: with any number)
     int copy_draft_min_len = 2;      // Task C1: DS41_COPY_DRAFT_MIN_LEN (default 2)
     bool sam_chain_enabled = true;   // DS41_SAM_CHAIN (default 1) — DSpark->SAM greedy chaining
     int sam_chain_max = 4;           // DS41_SAM_CHAIN_MAX (default 4)
@@ -337,6 +338,8 @@ struct ds41_engine_t {
     uint64_t split_id_clock = 0ULL;
     // DS41_L20_CKPT (default 0): resume from Layer-20 checkpoints below a prompt end. Set at init.
     bool l20_ckpt_enabled = false;
+    // DS41_PRE_THINK_CKPT: continuation-only checkpoint at (P - 1) before trailing <think>.
+    bool pre_think_ckpt_enabled = false;
     // Bounds on parked state (include/ds41_prefix_limits.hpp): parked slots per lineage and host
     // bytes of checkpoint snapshots (same env on every rank; evictions are rank-0 decisions).
     int32_t prefix_chain_max = ds41::prefix_limits::chain_max_from_env();
@@ -388,7 +391,7 @@ struct ds41_engine_t {
     std::vector<uint8_t> slot_in_use;
     std::vector<std::vector<int32_t>> slot_history;
     std::vector<std::array<ds41::runtime::SlotStateCheckpoint,
-                           ds41::ParkedSlotPrefixManager::kMaxCheckpointsPerSlot>> slot_checkpoints;
+                           ds41::ParkedSlotPrefixManager::kMaxStoredCheckpoints>> slot_checkpoints;
 
     // Preallocated per-step host scratch vectors (eliminates decode/worker heap allocs & jitter)
     struct DecodeHostScratch {
@@ -425,6 +428,7 @@ struct ds41_engine_t {
         std::vector<ds41::grammar::MaskedRow> test_rows; // DS41_REDRAW_TEST: rows of the pass
         std::vector<const ds41::runtime::TokenSampleOutput*> test_want; // and what it drew, nullptr where another way verifies
         uint64_t test_equal = 0u, test_apart = 0u; // rows equal to those of the pass, and rows for which the pass draws no token (every request in exact block verify)
+        uint64_t test_filtered = 0u, test_short[std::size(ds41::grammar::kRedrawTestFilters)]{}; // rows at T > 0, and those of them that the short list settles, for each filter of the test
 
         void reserve_for(const ds41_engine_t& engine) {
             // Up to 16 chats can fill the whole pass even with a smaller adaptive limit.

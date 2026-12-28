@@ -9,6 +9,7 @@
 #include "ds41_tp_layout.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +32,15 @@ inline constexpr int32_t kAdvanceComplete = 1;
 inline constexpr int32_t kAdvanceDeadEnd  = -1;
 
 inline bool env_redraw_test() noexcept { const char* v = std::getenv("DS41_REDRAW_TEST"); return v && std::strcmp(v, "1") == 0; }
+inline constexpr TokenFilter kRedrawTestFilters[] = {{0.95f, 0, 0.0f}, {0.9f, 0, 0.0f}, {1.0f, 20, 0.0f}, {1.0f, 0, 0.05f}, {0.8f, 40, 0.01f}};
+
+// Rank 0 settles top_p, top_k and min_p from the eight best logits of a row where they are enough (DS41_FILTER_SHORTLIST=0: always
+// from the whole row). The tokens are the same, so the ranks need not agree on it.
+// Off by default with three nodes: it has not run there.
+inline bool env_filter_short_list(int world_size) noexcept {
+    const char* v = std::getenv("DS41_FILTER_SHORTLIST");
+    return v && *v ? std::strcmp(v, "0") != 0 : world_size == 1 || world_size == 2 || world_size == 4;
+}
 
 // StartupAgreement::settings: every rank draws rows again and gathers their logits, so all of them or none must be able to
 // (row_logits_ready).
@@ -327,6 +337,10 @@ private:
 // counts, kMaxMaskedRows rows at a time, and settles them in the order of the path.
 template <typename Sample>
 struct FilteredRedraw {
+    bool   short_list = false; // DS41_FILTER_SHORTLIST
+    int    settled    = 0;     // rows of the last run() that needed the list only
+    double cpu_ms     = 0.0;   // and the time of all its rows on the CPU
+
     // The memory for a pass of `max_rows` rows, written once so that it is there before the first request needs it.
     void reserve(int32_t vocab, size_t max_rows) {
         const auto take = [](auto& v, size_t n) {
@@ -346,6 +360,8 @@ struct FilteredRedraw {
     template <typename Gather>
     bool run(std::vector<SampledPath<Sample>>& paths, int32_t vocab, Gather&& gather, int* total = nullptr) {
         const uint32_t words = vocab_words(vocab);
+        settled = 0;
+        cpu_ms  = 0.0;
         for (;;) {
             todo.clear();
             masks.clear();
@@ -365,18 +381,22 @@ struct FilteredRedraw {
                 const float* logits = gather(rows, n);
                 if (!logits) return false;
                 if (total) *total += n;
+                const auto t0 = std::chrono::steady_clock::now();
                 for (int i = 0; i < n; ++i) {
                     auto& path = paths[static_cast<size_t>(group[i].path)];
                     if (path.num_rows == 0) continue;
                     Sample& s = path.rows[group[i].row];
                     const TokenRace race{rows[i].seed, static_cast<uint64_t>(rows[i].position), 1.0 / static_cast<double>(rows[i].temperature)};
-                    const FilteredDraw d = draw_filtered(
-                        logits + static_cast<size_t>(i) * static_cast<size_t>(vocab), vocab,
-                        group[i].mask < 0 ? nullptr : masks.data() + group[i].mask, race, *path.filter, {s.token_id, s.best_score, false}, kept);
+                    const float*       row     = logits + static_cast<size_t>(i) * static_cast<size_t>(vocab);
+                    const uint32_t*    allowed = group[i].mask < 0 ? nullptr : masks.data() + group[i].mask;
+                    const FilteredDraw drawn{s.token_id, s.best_score, false};
+                    const FilteredDraw d = short_list ? draw_filtered_short(row, vocab, allowed, race, *path.filter, drawn, kept, settled)
+                                                      : draw_filtered(row, vocab, allowed, race, *path.filter, drawn, kept);
                     s.token_id   = std::max(0, d.token);
                     s.best_score = d.bad ? numeric_guard::fault_score() : d.score; // -1e300: the grammar allows no token
                     path.settled(group[i].row);
                 }
+                cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             }
         }
     }
