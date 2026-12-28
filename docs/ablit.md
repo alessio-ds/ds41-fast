@@ -1,9 +1,8 @@
 # Abliterated 1214 (`ABLIT=1`, optional)
 
-This is an opt-in addition on the community fork
-[`alessio-ds/ds41-fast`](https://github.com/alessio-ds/ds41-fast), branch `ablit`.
-**`ABLIT=0` is the default and the stock path is unchanged.** A PR upstream is
-possible if knapcio wants it.
+This is an opt-in addition (developed in the community fork
+[`alessio-ds/ds41-fast`](https://github.com/alessio-ds/ds41-fast), branch `ablit`).
+**`ABLIT=0` is the default and the stock path is unchanged.**
 
 `ABLIT=1` uses the gated
 [`drowzeys/keys-DeepSeekv4.1-1214-unleashed-diablo`](https://huggingface.co/drowzeys/keys-DeepSeekv4.1-1214-unleashed-diablo)

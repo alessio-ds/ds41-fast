@@ -81,11 +81,11 @@ The server listens on `127.0.0.1:8199` on rank 0 only and has no authentication.
 
 ## 🧪 Optional: abliterated 1214 (`ABLIT=1`)
 
-This community branch ([`alessio-ds/ds41-fast`](https://github.com/alessio-ds/ds41-fast), branch `ablit`) adds an opt-in `ABLIT=1` path. **`ABLIT=0` is the default and packs the stock checkpoint unchanged.**
+This optional addition (developed in [`alessio-ds/ds41-fast`](https://github.com/alessio-ds/ds41-fast), branch `ablit`) adds an opt-in `ABLIT=1` path. **`ABLIT=0` is the default and packs the stock checkpoint unchanged.**
 
 With `ABLIT=1`, `scripts/ablit_pack.sh` downloads the gated [drowzeys Keys overlay](https://huggingface.co/drowzeys/keys-DeepSeekv4.1-1214-unleashed-diablo) (`layers.10-35.attn.wo_b` only, lambda 3.5), builds a hardlinked index-remap view of your stock checkpoint (stock is never modified; ~1.1 GB extra), verifies with checksums and a tensor/file diff that only those 52 tensors differ, and packs the view. No weights are committed to git.
 
-Credits: **drowzeys** for the overlay/recipe, **knapcio** for ds41-fast, and **MiaAI-Lab** for the dsgb10 recipe and 2x `ABLIT=1` fork. Drowzeys measured refusal 32/32 and cyber 22/22 on Mia 4x GB10; those numbers are theirs and have not been measured on ds41-fast here yet. See **[docs/ablit.md](docs/ablit.md)** for usage, verification details, and credits. A PR upstream is possible if knapcio wants it.
+Credits: **drowzeys** for the overlay/recipe, **knapcio** for ds41-fast, and **MiaAI-Lab** for the dsgb10 recipe and 2x `ABLIT=1` fork. Drowzeys measured refusal 32/32 and cyber 22/22 on Mia 4x GB10; those numbers are theirs and have not been measured on ds41-fast here yet. See **[docs/ablit.md](docs/ablit.md)** for usage, verification details, and credits.
 
 ## 📚 Docs
 
