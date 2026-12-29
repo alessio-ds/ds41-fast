@@ -39,9 +39,9 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
 
-**v0.20.3 has startup protocol revision 28; v0.20.1 and v0.20.2 have 27.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
+**v0.20.4 has startup protocol revision 29, v0.20.3 has 28; v0.20.1 and v0.20.2 have 27.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
 
-**Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
+**Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older, and those of v0.20.4 with any older one. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
 
 1. Stop the cluster: `scripts/cluster_stop.sh --config cluster.conf`
 2. Check out the new release and run the [build step](#1-build-on-gb10) on rank 0 (four Sparks in a ring: rebuild with `SPARKNET_DIR`, see the [ring guide](switchless-ring.md#build)).
@@ -57,6 +57,12 @@ scripts/cluster_start.sh --config cluster.conf
 **Launcher scripts:** update the whole `scripts/` directory. `cluster_4x_start.sh`, `cluster_4x_stop.sh`, `cluster_3x_start.sh` and `cluster_3x_stop.sh` still work and call `cluster_start.sh` and `cluster_stop.sh`. The first start after the update reads both Engram tables of each node once to check them ([`DS41_VERIFY_ENGRAM`](tuning.md#1-operational-settings-scriptsclusterconfexample)).
 
 Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update the launcher and `ds41-serve` together on all nodes (`libds41_fast.so` is unchanged).
+
+### Upgrading to v0.20.4
+
+The same steps as for v0.20.3 below. Both files are new, and v0.20.4 refuses to run with a server, a library or another Spark of an older version. Packs and settings stay as they are.
+
+**Four Sparks:** the start now needs 512&nbsp;MiB more free memory on every Spark: the size of `rank{r}.ds41` + 3,000&nbsp;MiB + `DS41_MIN_FREE_MIB` + 512, so 6,584&nbsp;MiB above the pack with the default of 3,072. Until v0.20.3 it was 6,072. If it is refused with `MemAvailable ... is too little`, stop other programs on that Spark. If your `DS41_MIN_FREE_MIB` is above 3,072, you can also lower it by 512, but not below 3,072: then the start needs as much as before, and the watchdog acts 512&nbsp;MiB later.
 
 ### Upgrading to v0.20.3
 
@@ -414,7 +420,7 @@ Before v0.12.0 the minimum was 4,096 rows. It was set after a 4,077-row continua
 
 ### What the cache reports and where it stops
 
-- Usage: OpenAI responses report the reused prompt tokens in `usage.prompt_tokens_details.cached_tokens`; Anthropic responses move them from `input_tokens` to `cache_read_input_tokens` (`cache_creation_input_tokens` is 0). `/v1/chat/completions` also reports `usage.completion_tokens_details.reasoning_tokens`: the part of `completion_tokens` up to and including `</think>`, the same count as in the [Responses API](#input-and-output). `/v1/completions` does not separate reasoning and leaves the field out. `/metrics` counts `ds41_prefix_requests_total{outcome="exact|checkpoint|resume|miss"}`, the reused and prefilled tokens, cancel parks and shared adoptions.
+- Usage: OpenAI responses report the reused prompt tokens in `usage.prompt_tokens_details.cached_tokens`; Anthropic responses move them from `input_tokens` to `cache_read_input_tokens` (`cache_creation_input_tokens` is 0) and count the thinking in `usage.output_tokens_details.thinking_tokens`. All routes count the first thinking section of an answer, up to and including `</think>`. `/v1/chat/completions` also reports `usage.completion_tokens_details.reasoning_tokens`: the part of `completion_tokens` up to and including `</think>`, the same count as in the [Responses API](#input-and-output). `/v1/messages` reports it as `usage.output_tokens_details.thinking_tokens`, the name in Anthropic's API; a stream has it in the last `message_delta`. `/v1/completions` does not separate reasoning and leaves the field out. `/metrics` counts `ds41_prefix_requests_total{outcome="exact|checkpoint|resume|miss"}`, the reused and prefilled tokens, cancel parks and shared adoptions.
 - Streams send a keepalive when they have sent nothing for `DS41_SSE_KEEPALIVE_SECS` (default 10, `0` = off): an Anthropic `ping` event or an SSE comment line for OpenAI clients. So a long cold prefill does not look idle to client or proxy timeouts, and neither does a long list or object as a tool argument, which is sent in one piece.
 - A cancelled request (Esc, disconnect, timeout) keeps its cached prefix (`DS41_PREFIX_CANCEL_PARK`), and a checkpoint hit no longer takes the parked conversation away from other requests (`DS41_PREFIX_SHARE`).
 - Requests that arrive together with a shared uncached prefix of at least 8,192 tokens prefill it once (`DS41_PREFIX_INFLIGHT_SHARE`): the first one computes it, the others wait and resume from it while it keeps running.
@@ -464,8 +470,8 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 | `stream_options: {"include_usage": true}` | On `/v1/chat/completions` and `/v1/completions`: a stream ends with one more chunk that has the token usage and an empty `choices` list, as in the OpenAI API. Without it a stream has no usage |
 | `POST /tokenize` | `{"prompt": "...", "add_special_tokens": false}` returns `tokens`, `count` and `max_model_len` |
 | `POST /detokenize` | `{"tokens": [...]}` returns the text as `prompt` |
-| `cache_salt` | String up to 4,096 bytes. Requests with different salts never share a cached prefix. OpenAI endpoints only |
-| `ignore_eos` | `true` keeps generating after the end-of-sequence token until `max_tokens` or a stop sequence. OpenAI endpoints only |
+| `cache_salt` | String up to 4,096 bytes. Requests with different salts never share a cached prefix. Only for `/v1/chat/completions` and `/v1/completions` without images; HTTP `400` elsewhere |
+| `ignore_eos` | `true` keeps generating after the end-of-sequence token until `max_tokens` or a stop sequence. Only for `/v1/chat/completions` and `/v1/completions` without images; HTTP `400` elsewhere |
 
 ## Numerical faults
 
@@ -537,7 +543,7 @@ An ID only finds the stored items. Every request renders and tokenizes the whole
 | Variable | Default | Effect |
 | :--- | ---: | :--- |
 | `DS41_RESPONSES_STORE_MAX` | `512` | Stored responses; the least recently used goes first. `0` disables storage |
-| `DS41_RESPONSES_STORE_MIB` | `256` | Memory for stored items and responses on rank 0, shared history counted once. While `MemAvailable` is below `DS41_MIN_FREE_MIB`, a store above a quarter of this keeps its size: a new response is always stored, and the oldest ones make room |
+| `DS41_RESPONSES_STORE_MIB` | `256` | Memory for stored items and responses on rank 0, shared history counted once. While `MemAvailable` is below `DS41_MIN_FREE_MIB` + 512, a store above a quarter of this keeps its size: a new response is always stored, and the oldest ones make room |
 | `DS41_RESPONSES_TTL_SECS` | `3600` | Idle time before a response is dropped. `0` disables expiry |
 
 **Privacy:** the server has no authentication, and clients are not isolated from each other. Any client that can reach the port and has a response ID can read, continue or delete that conversation. IDs are 128-bit random values, so treat them as secrets and keep them out of shared logs.
@@ -608,7 +614,7 @@ When a prompt needs more context memory and a Spark cannot get it within 5&nbsp;
 
 If the second try fails too, the context memory does not grow for 30&nbsp;s. Running answers go on in that time, and prompts that fit into the memory that is already there are served as usual. For a longer one the server drops idle conversations from its prefix cache. If that is not enough, this one request gets HTTP 503 (529 on `/v1/messages`) with the text `try again in a minute`. After the 30&nbsp;s the server tries to grow again; it does not need a restart for that.
 
-An image on one or two Sparks can need the two tries twice. In the log these tries have the word `REJECTED` and 5000&nbsp;`ms` or more, followed by a line with `free memory may be in small pieces`. If they come back often, restart as described below. Three and four Sparks have much more free memory, so this should be rare there.
+An image can need the two tries twice. In the log these tries have the word `REJECTED` and 5000&nbsp;`ms` or more, followed by a line with `free memory may be in small pieces`. If they come back often, restart as described below. Three and four Sparks have much more free memory, so this should be rare there.
 
 If pauses remain, stop the server and run this on every node before the next start:
 
@@ -629,7 +635,7 @@ scripts/cluster_stop.sh --config cluster.conf
 scripts/cluster_start.sh --config cluster.conf
 ```
 
-`cluster_start.sh` alone refuses with `already running`. If the error comes back, check the drive or the cable that the log names before you go on.
+A program that watches the server has to do the same: when `/health` answers 503 with `faulted`, stop all nodes and start them together. Restarting one node does not help. `cluster_start.sh` alone refuses with `already running`. If the error comes back, check the drive or the cable that the log names before you go on.
 
 #### Two to four Sparks: set a longer network limit
 

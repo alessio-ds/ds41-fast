@@ -114,7 +114,7 @@ constexpr uint32_t kFwdFlagInlineEngramLookahead = 1024u;
 // onto the next step's CmdForward or CmdDraftDspark!
 constexpr uint32_t kFwdFlagInlineTruncate        = 2048u;
 // v0.7 Native Vision: bit 20 (bits 12..19 are ds41::c1_pipe::kCommandMask) marks a vision-bearing
-// CMD_FORWARD sent strictly over TCP FIFO behind CMD_VISION_CHUNK with matching uint32_t sequence ID.
+// CMD_FORWARD sent behind CMD_VISION_CHUNK, in order on RDMA or TCP, with matching uint32_t sequence ID.
 constexpr uint32_t kFwdFlagHasVisionChunk        = 1u << 20;
 // DS41_PREFIX_XMODAL: run this forward as a vision chunk although it carries no image row
 // (Ds41Tp4Runtime::set_next_vision_class). Never set together with kFwdFlagHasVisionChunk.

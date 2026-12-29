@@ -481,6 +481,7 @@ struct ds41_engine_t {
     bool                            has_all_bias_vl = false;
     bool                            vision_offload_lazy = false;
     uint64_t                        vision_refused_need_mib = 0u; // MemAvailable that the last refused image needed
+    int32_t                         vision_refused_keep_slot = -1; // the parked prefix without which that request never fits
     uint32_t                        vision_idle_unload_sec = ds41::vision_offload::kDefaultIdleUnloadSec;
     std::chrono::steady_clock::time_point vision_last_used_tp{};
     bool                            vision_has_last_used = false;
@@ -506,6 +507,10 @@ struct ds41_engine_t {
     uint32_t                        worker_staged_vis_seq = 0u;
     bool                            worker_staged_vis_is_roce = false;
     std::chrono::steady_clock::time_point worker_staged_vis_tp{};
+    // For the log of a fault: when this rank last looked for a command, and how it got the last picture command.
+    std::chrono::steady_clock::time_point worker_poll_tp{};
+    int64_t worker_vis_away_ms = 0, worker_vis_poll_ms = 0;
+    bool    worker_vis_tcp = false;
 
     PrefillSliceRun slice;
 

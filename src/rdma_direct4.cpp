@@ -331,9 +331,11 @@ struct DualRailRoceLink::RailState {
             destroy_ctrl_channel();
             return;
         }
-        int cflags = fcntl(ctrl_comp_ch->fd, F_GETFL, 0);
-        if (cflags >= 0) {
-            (void)fcntl(ctrl_comp_ch->fd, F_SETFL, cflags | O_NONBLOCK);
+        // ack_ctrl_recv_events() reads until nothing is left. On a blocking descriptor it would wait there for ever.
+        const int cflags = fcntl(ctrl_comp_ch->fd, F_GETFL, 0);
+        if (cflags < 0 || fcntl(ctrl_comp_ch->fd, F_SETFL, cflags | O_NONBLOCK) != 0) {
+            destroy_ctrl_channel();
+            return;
         }
         ctrl_cq = ibv_create_cq(ctx, 256, nullptr, ctrl_comp_ch, 0);
         ctrl_tx_mr = ibv_reg_mr(pd, ctrl_tx_buf, ds41::ctrl::kRdmaCtrlSlotBytes, IBV_ACCESS_LOCAL_WRITE);

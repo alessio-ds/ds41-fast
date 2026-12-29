@@ -11,6 +11,7 @@ mod dsml_parser;
 mod encoding1214;
 mod ffi;
 mod json_schema;
+mod limits;
 mod pace;
 mod response_store;
 mod responses;
@@ -928,9 +929,10 @@ fn parse_json(body: &str) -> Result<JsonVal, String> {
     Ok(value)
 }
 
-fn parse_image_block_to_prepared(item: &JsonVal, request: &vision::Preparing) -> Result<vision::PreparedImage, String> {
+/// The file of an image block, in base64.
+fn image_block_file(item: &JsonVal) -> Result<&str, String> {
     let kind = item.get("type").and_then(JsonVal::as_str).unwrap_or("");
-    let base64 = match kind {
+    match kind {
         "image_url" => {
             let iu = item
                 .get("image_url")
@@ -943,7 +945,7 @@ fn parse_image_block_to_prepared(item: &JsonVal, request: &vision::Preparing) ->
                     .ok_or_else(|| "image_url object missing string 'url' field".to_string())?,
                 _ => return Err("invalid 'image_url' field type".to_string()),
             };
-            vision::data_url_payload(url)?
+            vision::data_url_payload(url)
         }
         "image" => {
             if let Some(source) = item.get("source") {
@@ -956,7 +958,7 @@ fn parse_image_block_to_prepared(item: &JsonVal, request: &vision::Preparing) ->
                         .get("url")
                         .and_then(JsonVal::as_str)
                         .ok_or_else(|| "image source missing 'url'".to_string())?;
-                    vision::data_url_payload(url)?
+                    vision::data_url_payload(url)
                 } else if src_type == "base64" {
                     let media_type = source
                         .get("media_type")
@@ -970,58 +972,44 @@ fn parse_image_block_to_prepared(item: &JsonVal, request: &vision::Preparing) ->
                     source
                         .get("data")
                         .and_then(JsonVal::as_str)
-                        .ok_or_else(|| "base64 image source missing 'data'".to_string())?
+                        .ok_or_else(|| "base64 image source missing 'data'".to_string())
                 } else {
-                    return Err(format!("unsupported Anthropic image source type '{src_type}'"));
+                    Err(format!("unsupported Anthropic image source type '{src_type}'"))
                 }
             } else if let Some(url) = item.get("url").and_then(JsonVal::as_str) {
-                vision::data_url_payload(url)?
+                vision::data_url_payload(url)
             } else {
-                return Err("image block missing 'source' or 'url'".to_string());
+                Err("image block missing 'source' or 'url'".to_string())
             }
         }
-        other => return Err(format!("unsupported image block type '{other}'")),
-    };
-    vision::resolve_image_until(base64, vision_cache::global(), request)
+        other => Err(format!("unsupported image block type '{other}'")),
+    }
 }
 
-/// Adds one image to those of the request, within the limits for all of them.
-fn add_image(
+/// Adds the file of one image to those of the request. `vision::prepare_images` reads them once all messages are there, because only
+/// then their order in the prompt is known. How many images are new is known only when the engine has looked for a cached prefix.
+fn add_image<'a>(
     vision_enabled: bool,
-    images: &mut Vec<vision::PreparedImage>,
-    total_vis_tokens: &mut u32,
-    request: &vision::Preparing,
-    prepare: impl FnOnce() -> Result<vision::PreparedImage, String>,
+    files: &mut Vec<&'a str>,
+    file: impl FnOnce() -> Result<&'a str, String>,
 ) -> Result<encoding1214::ContentBlock, String> {
-    // Reject BEFORE base64 decoding / C stb_image when vision is disabled (--no-vision).
     if !vision_enabled {
         return Err("vision is disabled; restart without --no-vision".to_string());
     }
-    if images.len() >= vision::MAX_IMAGES_PER_REQUEST {
+    if files.len() >= vision::MAX_IMAGES_PER_REQUEST {
         return Err(format!("too many images in request (max {})", vision::MAX_IMAGES_PER_REQUEST));
     }
-    request.check()?;
-    let prepared = prepare()?;
-    let next_total = total_vis_tokens.saturating_add(prepared.span_tokens);
-    if next_total > vision::MAX_VISION_TOKENS_PER_REQUEST {
-        return Err(format!(
-            "total image tokens ({next_total}) exceeds per-request limit ({})",
-            vision::MAX_VISION_TOKENS_PER_REQUEST
-        ));
-    }
-    *total_vis_tokens = next_total;
-    images.push(prepared);
-    Ok(encoding1214::ContentBlock::Image(images.len() - 1))
+    files.push(file()?);
+    Ok(encoding1214::ContentBlock::Image(files.len() - 1))
 }
 
-fn parse_content_blocks_with_images(
-    val: &JsonVal,
+fn parse_content_blocks_with_images<'a>(
+    val: &'a JsonVal,
     strip_billing: bool,
     // User messages and tool results: name what cannot be shown, like the official encoder.
     mark_unsupported: bool,
     vision_enabled: bool,
-    images: &mut Vec<vision::PreparedImage>,
-    total_vis_tokens: &mut u32,
+    files: &mut Vec<&'a str>,
     request: &vision::Preparing,
 ) -> Result<Vec<encoding1214::ContentBlock>, String> {
     let clean = |s: &str| -> String {
@@ -1055,8 +1043,7 @@ fn parse_content_blocks_with_images(
                     }
                     "thinking" | "redacted_thinking" => {}
                     "image" | "image_url" => {
-                        let prepare = || parse_image_block_to_prepared(item, request);
-                        blocks.push(add_image(vision_enabled, images, total_vis_tokens, request, prepare)?);
+                        blocks.push(add_image(vision_enabled, files, || image_block_file(item))?);
                     }
                     "tool_result" => {
                         let sub = match item.get("content") {
@@ -1065,8 +1052,7 @@ fn parse_content_blocks_with_images(
                                 false,
                                 true,
                                 vision_enabled,
-                                images,
-                                total_vis_tokens,
+                                files,
                                 request,
                             )?,
                             None => Vec::new(),
@@ -1296,7 +1282,8 @@ fn parse_tools(root: &JsonVal) -> Result<Option<encoding1214::ContentBlock>, Str
 
 /// Parse full multi-message conversation preserving `"system"`, `"user"`, `"assistant"`, `"tool"`
 /// roles in exact order (plus optional Anthropic top-level `"system"` field), decoding any inline
-/// OpenAI `image_url` or Anthropic `image` blocks into `PreparedImage`s. Stops between two images if the client is gone.
+/// OpenAI `image_url` or Anthropic `image` blocks into `PreparedImage`s, in the order of the prompt. Stops between two images if
+/// the client is gone.
 fn parse_chat_messages_until(
     root: &JsonVal,
     vision_enabled: bool,
@@ -1308,22 +1295,18 @@ fn parse_chat_messages_until(
     let twice = root.other_fields(&["messages", "system", "tools"]).map(response_store::heap_bytes).sum::<usize>();
     let request = vision::Preparing::new(disconnected, response_store::heap_bytes(root) + twice);
     let mut msgs = Vec::new();
-    let mut images = Vec::new();
-    let mut total_vis_tokens = 0u32;
+    let mut files = Vec::new();
     // Support Anthropic top-level `"system"` string or content-block array.
     if let Some(sys_val) = root.get("system") {
-        let mut sys_imgs = Vec::new();
-        let mut sys_vis_tokens = 0u32;
         let blocks = parse_content_blocks_with_images(
             sys_val,
             true,
             false,
             vision_enabled,
-            &mut sys_imgs,
-            &mut sys_vis_tokens,
+            &mut files,
             &request,
         )?;
-        if !sys_imgs.is_empty() {
+        if !files.is_empty() {
             return Err("images are not supported in system messages".to_string());
         }
         if !blocks.is_empty() {
@@ -1348,7 +1331,7 @@ fn parse_chat_messages_until(
             .to_string();
         request.holds(role.capacity());
         let strip_billing = matches!(role.as_str(), "system" | "developer" | "user");
-        let prev_imgs = images.len();
+        let prev_imgs = files.len();
         let mut blocks = match item.get("content") {
             // Empty user content still takes part in the blank-line join of merged messages.
             None | Some(JsonVal::Null) if role == "user" => vec![encoding1214::ContentBlock::Text(String::new())],
@@ -1357,13 +1340,12 @@ fn parse_chat_messages_until(
                 strip_billing,
                 matches!(role.as_str(), "user" | "tool"),
                 vision_enabled,
-                &mut images,
-                &mut total_vis_tokens,
+                &mut files,
                 &request,
             )?,
             None => Vec::new(),
         };
-        if matches!(role.as_str(), "system" | "developer" | "assistant" | "latest_reminder") && images.len() > prev_imgs {
+        if matches!(role.as_str(), "system" | "developer" | "assistant" | "latest_reminder") && files.len() > prev_imgs {
             return Err(format!("images are not supported in '{role}' messages"));
         }
         let reasoning = if role == "assistant" {
@@ -1406,7 +1388,6 @@ fn parse_chat_messages_until(
         });
         request.holds(msgs[msgs.len() - 1].own_bytes());
     }
-    drop(request);
     if msgs.is_empty() {
         return Err("'messages' must not be empty".to_string());
     }
@@ -1431,8 +1412,8 @@ fn parse_chat_messages_until(
             .find_map(|b| if let encoding1214::ContentBlock::Tools { instruction, .. } = b { Some(instruction) } else { None });
         *last.ok_or("tool_choice requires a matching tool")? = line;
     }
-    let mut unordered: Vec<Option<vision::PreparedImage>> = images.into_iter().map(Some).collect();
-    let images = encoding1214::image_order(&msgs).into_iter().map(|i| unordered[i].take().unwrap()).collect();
+    let files: Vec<_> = encoding1214::image_order(&msgs).into_iter().map(|i| files[i]).collect();
+    let images = vision::prepare_images(&files, vision_cache::global(), &request).map_err(|(_, err)| err)?;
     Ok((msgs, images))
 }
 
@@ -1565,7 +1546,7 @@ fn image_error_anthropic(err: &str) -> String {
         return anthropic_invalid_error(err);
     }
     let msg = format!(r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#, json_escape(err));
-    http_json_error("529 Overloaded", &msg)
+    try_again("529 Overloaded", &msg)
 }
 
 // Preserve the distinction between greedy and sampled requests across the C float ABI.
@@ -1984,6 +1965,9 @@ fn engine_submit(
     if engine.supports_image_refs() {
         let verify = vision_cache::global().verify();
         let mut refs: Vec<ffi::Ds41ImageRef> = images.iter_mut().map(|i| i.ffi_ref(verify)).collect();
+        let bytes = limits::host_patch_bytes();
+        let vision_host_mib = if bytes == limits::DEFAULT_HOST_PATCH_BYTES { 0 } else { (bytes >> 20) as u16 };
+        let opts = &ffi::Ds41SubmitOpts { vision_host_mib, ..*opts };
         if !opts.is_default() {
             return match engine.submit_images_ex(params, prompt_ids, &mut refs, opts) {
                 Ok(cached) => {
@@ -2009,9 +1993,10 @@ fn engine_submit(
     if !opts.is_default() {
         return (ffi::DS41_ERR_NOT_FOUND, None);
     }
-    // This call cannot ask for missing pixels.
+    // This call cannot ask for missing pixels, and all images are new for it.
     if images.iter().any(|img| img.patches_f32.is_empty()) {
-        return (vision::pixels_can_fit(images.iter()).err().unwrap_or(ffi::DS41_ERR_OOM_FLOOR), None);
+        let fit = vision::new_can_fit(images.iter()).and_then(|()| vision::pixels_can_fit(images.iter()));
+        return (fit.err().unwrap_or(ffi::DS41_ERR_OOM_FLOOR), None);
     }
     let c_imgs: Vec<ffi::Ds41ImageInput> = images
         .iter()
@@ -5039,6 +5024,16 @@ fn chat_stream_end(head: &str, finish_reason: &str, usage: Option<String>) -> St
     format!("data: {{{head},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n{usage}data: [DONE]\n\n")
 }
 
+/// Anthropic output usage fields. `output_tokens` includes the thinking; its part is in
+/// `output_tokens_details.thinking_tokens`, counted like `reasoning_tokens` of the OpenAI routes.
+/// A stream has the details only in its last `message_delta`, as in Anthropic's API.
+fn anthropic_output_usage_fields(completion_tokens: usize, reasoning_tokens: usize) -> String {
+    format!(
+        "\"output_tokens\":{completion_tokens},\"output_tokens_details\":{{\"thinking_tokens\":{}}}",
+        reasoning_tokens.min(completion_tokens)
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_openai_chat_response_with_stop(
     req_id: u64,
@@ -5158,6 +5153,7 @@ fn format_anthropic_message_response(
         prompt_tokens,
         0,
         completion_tokens,
+        0,
         finish_reason_code,
         parsed,
         None,
@@ -5172,6 +5168,7 @@ fn format_anthropic_message_response_with_stop(
     prompt_tokens: usize,
     cached_tokens: usize,
     completion_tokens: usize,
+    reasoning_tokens: usize,
     finish_reason_code: u8,
     parsed: &dsml_parser::ParsedCompletion,
     matched_stop: Option<&str>,
@@ -5189,6 +5186,7 @@ fn format_anthropic_message_response_with_stop(
     };
     let msg_id = format!("msg_ds41_{req_id}");
     let input_usage = anthropic_input_usage_fields(prompt_tokens, cached_tokens);
+    let output_usage = anthropic_output_usage_fields(completion_tokens, reasoning_tokens);
 
     // Preserve ordered non-reasoning content blocks ([text, tool_use, text]) for Anthropic
     // streaming/non-streaming parity. Fall back when a test constructs ParsedCompletion manually.
@@ -5272,7 +5270,7 @@ fn format_anthropic_message_response_with_stop(
             );
         }
         sse.push_str(&format!(
-            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}\n\n"
+            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{input_usage},{output_usage}}}}}\n\n"
         ));
         sse.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
         format!(
@@ -5315,7 +5313,7 @@ fn format_anthropic_message_response_with_stop(
         let resp_body = format!(
             "{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\
               \"content\":[{}],\"stop_reason\":\"{stop_reason}\"{stop_seq_field},\
-              \"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}",
+              \"usage\":{{{input_usage},{output_usage}}}}}",
             content_blocks.join(",")
         );
         format!(
@@ -5407,6 +5405,11 @@ fn http_json_error(status: &str, body: &str) -> String {
     )
 }
 
+/// The answer to a request that the server cannot take right now. Many clients wait as long as this says and try again.
+fn try_again(status: &str, body: &str) -> String {
+    http_json_error(status, body).replacen("\r\n", "\r\nRetry-After: 5\r\n", 1)
+}
+
 fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) -> String {
     eprintln!(
         "ds41-serve submit failed: rc={rc} req={} prompt_len={prompt_len} max_tokens={} temp={} top_p={} top_k={}",
@@ -5429,7 +5432,7 @@ fn submit_error_openai(rc: i32, params: &ffi::Ds41ReqParams, prompt_len: usize) 
     }
     if rc == ffi::DS41_ERR_ADMISSION || rc == ffi::DS41_ERR_OOM_FLOOR {
         let msg = format!(r#"{{"error":"{}"}}"#, refused_text(rc, "engine busy or admission rejected"));
-        return http_json_error("503 Service Unavailable", &msg);
+        return try_again("503 Service Unavailable", &msg);
     }
     let msg = format!("{{\"error\":\"engine submit failed (rc={rc})\"}}");
     http_json_error("500 Internal Server Error", &msg)
@@ -5533,13 +5536,8 @@ fn prepare_chat_with_vision_and_schema(
         }
     }
     let (mut msgs, images) = parse_chat_messages_until(root, vision_enabled, disconnected).map_err(|err| {
-        let status = if vision::is_overload(&err) {
-            "503 Service Unavailable"
-        } else {
-            "400 Bad Request"
-        };
         let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
-        http_json_error(status, &msg)
+        if vision::is_overload(&err) { try_again("503 Service Unavailable", &msg) } else { http_json_error("400 Bad Request", &msg) }
     })?;
     if let Some(schema) = &compiled_schema {
         for m in &mut msgs {
@@ -5819,7 +5817,7 @@ fn submit_error_anthropic(submit_rc: i32) -> String {
             r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#,
             refused_text(submit_rc, "engine busy")
         );
-        return http_json_error("529 Overloaded", &msg);
+        return try_again("529 Overloaded", &msg);
     }
     let detail = if submit_rc == ffi::DS41_ERR_INTERNAL {
         "internal engine error".to_string()
@@ -6000,6 +5998,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         prompt_len,
         cached_prompt_tokens(gen.prefix, prompt_len),
         gen.completion_tokens,
+        gen.reasoning_tokens,
         gen.finish_reason_code,
         &parsed,
         matched_stop.as_deref(),
@@ -6795,6 +6794,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, tools_enabled);
     let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
     let mut completion_tokens: usize = 0;
+    let mut reasoning = ReasoningTokens::new(Some(tokenizer), thinking_on);
     let mut progress_steps: usize = 0;
     let mut open_block = AnthropicOpenBlock::None;
     let mut next_block_idx: usize = 0;
@@ -6842,6 +6842,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             first_step = Some(Instant::now());
         }
         progress_steps += 1;
+        reasoning.push(&toks);
         let (done_opt, stop_hit) = decode_step_with_stop_filter(
             &toks,
             tokenizer,
@@ -7058,8 +7059,9 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     } else {
         ("max_tokens", String::new())
     };
+    let output_usage = anthropic_output_usage_fields(completion_tokens, reasoning.count);
     let tail = format!(
-        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}\n\n\
+        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{input_usage},{output_usage}}}}}\n\n\
          event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     );
     let _ = write_sse_frame(tcp, &tail);
@@ -7417,7 +7419,7 @@ fn handle_completion_prompt_logprobs<B: EngineBackend>(
         }
         Err(GenerationError::EngineError(rc @ (ffi::DS41_ERR_ADMISSION | ffi::DS41_ERR_OOM_FLOOR))) => {
             let msg = format!(r#"{{"error":"{}"}}"#, refused_text(rc, "engine busy"));
-            return Some(http_json_error("503 Service Unavailable", &msg));
+            return Some(try_again("503 Service Unavailable", &msg));
         }
         Err(GenerationError::EngineError(ffi::DS41_ERR_INVALID_ARG)) => {
             return Some(sampling_error("prompt", "Invalid prompt tokens or length", "invalid_parameter"));
@@ -8886,6 +8888,11 @@ fn main() {
         }
     }
 
+    let limits = limits::Limits::from_env().unwrap_or_else(|err| {
+        eprintln!("ds41-serve: {err}");
+        std::process::exit(2);
+    });
+
     let load_cfg = ffi::EngineLoadConfig {
         rank: cli.rank,
         world_size: cli.world_size,
@@ -9016,6 +9023,7 @@ fn main() {
         std::process::exit(2);
     }
 
+    limits.install();
     let listener = TcpListener::bind(&cli.bind_addr).expect("bind TCP listener");
     let _ = listener.set_nonblocking(true);
     let driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&engine), model_catalog));
@@ -11781,6 +11789,38 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn raised_limits_let_one_request_bring_more_images() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::raised_limits_let_one_request_bring_more_images"])
+                .envs([("OWN_TEST_PROCESS", "1"), ("DS41_VISION_HOST_MIB", "512"), ("DS41_MIN_FREE_MIB", "3072")])
+                .output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        limits::Limits::from_env().unwrap().set();
+        assert_eq!(limits::host_patch_bytes(), 512 << 20);
+        let small = |patches: usize| {
+            let img = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
+            let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
+            bare.activate(b"w");
+            let raw = vision::parse_data_image_url(&tagged_png_url("raised")).unwrap();
+            bare.admit(bare.source_id(&raw), img, None);
+            let images: Vec<_> = (0..patches).map(|_| vision::resolve_image(raw.clone(), &bare).unwrap()).collect();
+            vision::pixels_can_fit(images.iter())
+        };
+        assert_eq!(small(128), Ok(())); // 437 MiB
+        let text = vision::never_fit_text(small(151).unwrap_err()).unwrap();
+        assert!(text.contains("need 516 MiB, the server takes 512 MiB") && text.contains("DS41_VISION_HOST_MIB"), "{text}");
+        // Without /proc/meminfo nothing above the default is given out, because nobody knows whether it is there.
+        if vision_cache::mem_available().is_none() {
+            let held = vision::VisionHostReservation::try_reserve(250 << 20).unwrap();
+            assert!(vision::is_overload(&vision::VisionHostReservation::try_reserve(10 << 20).unwrap_err()));
+            drop(held);
+        }
+    }
+
+    #[test]
     fn test_anthropic_parity_and_thinking_blocks() {
         // 1. max_tokens ceiling raised to 131072 and invalid params return 400
         let ok_large = parse_json(
@@ -12694,34 +12734,61 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             parse_chat_messages_with_images(&parse_json(&body).unwrap(), true)
                 .map(|(_, images)| images.iter().map(|i| i.span_tokens).sum::<u32>())
         };
-        assert_eq!(parse(&[(13, 13); 128]), Ok(128 * 184));
-        assert_eq!(parse(&[(13, 13); 129]).unwrap_err(), "too many images in request (max 128)");
-        let mut shapes = vec![(1, 1021); 25]; // 1,024 tokens each
-        shapes.push((17, 35)); // 614
-        assert_eq!(parse(&shapes), Ok(26_214));
-        shapes[25] = (1, 612); // 615
-        assert_eq!(parse(&shapes).unwrap_err(), "total image tokens (26215) exceeds per-request limit (26214)");
+        // Whether their tokens are too many is known only when the engine has looked for a cached prefix.
+        assert_eq!(parse(&[(1, 1021); 1024]), Ok(1024 * 1024));
+        assert_eq!(parse(&[(13, 13); 1025]).unwrap_err(), "too many images in request (max 1024)");
     }
 
-    /// 127 images in the conversation and a new one: patches only for the new one, if either the prefix or the encoded images
-    /// are still there.
+    /// Images of a conversation that is cached need no patches and do not count, however many there are.
+    /// A new image that comes before 27 old ones of full HD, but stands behind them in the prompt, because the results of tools
+    /// are put in the order of the calls.
+    #[test]
+    fn a_new_image_of_a_tool_counts_where_it_stands_in_the_prompt() {
+        let cache = vision_cache::global();
+        cache.activate(b"test-weights");
+        let grid = vision_cache::Grid { n_vit_h: 69, n_vit_w: 122, n_llm_h: 23, n_llm_w: 41, span_tokens: 968 };
+        // Known images are not decoded, so these files can be anything.
+        let old: Vec<_> = (0..27).map(|i| { let raw = format!("an old image {i}").into_bytes(); cache.admit(cache.source_id(&raw), grid, None); to_base64(&raw) }).collect();
+        let new = tagged_png_url("new-one-first");
+        let new = vision::data_url_payload(&new).unwrap();
+        let (chat, anthropic) = (
+            |file: &str| format!(r#"{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{file}"}}}}"#),
+            |file: &str| format!(r#"{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{file}"}}}}"#),
+        );
+        let list = |image: &dyn Fn(&str) -> String| old.iter().map(|f| image(f)).collect::<Vec<_>>().join(",");
+        let bodies = [
+            format!(r#"{{"messages":[{{"role":"user","content":"look"}},{{"role":"assistant","tool_calls":[{{"id":"a","type":"function","function":{{"name":"f","arguments":"{{}}"}}}},{{"id":"b","type":"function","function":{{"name":"f","arguments":"{{}}"}}}}]}},
+                {{"role":"tool","tool_call_id":"b","content":[{}]}},{{"role":"tool","tool_call_id":"a","content":[{}]}}]}}"#, chat(new), list(&chat)),
+            format!(r#"{{"messages":[{{"role":"user","content":"look"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"a","name":"f","input":{{}}}},{{"type":"tool_use","id":"b","name":"f","input":{{}}}}]}},
+                {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"b","content":[{}]}},{{"type":"tool_result","tool_use_id":"a","content":[{}]}}]}}]}}"#, anthropic(new), list(&anthropic)),
+        ];
+        for body in bodies {
+            let (_, images) = parse_chat_messages_with_images(&parse_json(&body).unwrap(), true).unwrap();
+            assert_eq!(images.iter().map(|i| i.span_tokens).collect::<Vec<_>>(), [vec![968; 27], vec![184]].concat());
+            // 26 old ones and the new one are 25,352 tokens. The first one cannot be new as well.
+            let held: Vec<_> = images.iter().map(|i| i.held_bytes() > 0).collect();
+            assert_eq!(held, [vec![false], vec![true; 27]].concat());
+        }
+    }
+
     #[test]
     fn old_images_of_a_long_conversation_need_no_patches() {
         let load = || {
             let cfg = ffi::EngineLoadConfig { max_slots: 4, enable_vision: true, ..Default::default() };
             ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap()
         };
-        // The images of a request with `n` of them that had patches.
-        let ask = |engine: &ffi::LoadedEngine, cache: &vision_cache::FeatureCache, n: usize| {
+        // The images of a request with `n` of them that had patches, and its status.
+        let submit = |engine: &ffi::LoadedEngine, cache: &vision_cache::FeatureCache, n: usize| {
             let mut prompt = vec![0];
-            let images = (0..n).map(|i| {
-                let raw = vision::parse_data_image_url(&tagged_png_url(&format!("history-{i}"))).unwrap();
-                let mut img = vision::resolve_image(raw, cache).unwrap();
+            let urls: Vec<_> = (0..n).map(|i| tagged_png_url(&format!("history-{i}"))).collect();
+            let files: Vec<_> = urls.iter().map(|u| vision::data_url_payload(u).unwrap()).collect();
+            let images = vision::prepare_images(&files, cache, &vision::Preparing::new(&|| false, 0)).unwrap().into_iter().map(|mut img| {
                 img.span_start = prompt.len() as u32;
                 prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
                 prompt.push(20);
                 img
-            }).collect();
+            });
+            let images: Vec<_> = images.collect();
             let mut decoded = 0;
             let rc = vision::submit_resolving(cache, prompt, images, |p, mut imgs| {
                 decoded = decoded.max(imgs.iter().filter(|i| !i.patches_f32.is_empty()).count());
@@ -12729,23 +12796,49 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
                 let (rc, _) = engine_submit(engine, &short_req(id, 1), &p, &mut imgs, &ffi::Ds41SubmitOpts::default());
                 (rc, (), p, imgs)
             });
-            assert_eq!(rc, Ok(()));
             while engine.metrics().active_slots > 0 {
                 engine.step(&mut std::array::from_fn::<_, 8, _>(|_| ffi::Ds41StepToken::default())).unwrap();
             }
+            (decoded, rc)
+        };
+        let ask = |engine: &ffi::LoadedEngine, cache: &vision_cache::FeatureCache, n: usize| {
+            let (decoded, rc) = submit(engine, cache, n);
+            assert_eq!(rc, Ok(()), "{n} images");
             decoded
         };
         // No encoded images are kept, as on one Spark: the prefix alone is enough.
         let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
-        // With them the prefix is not needed: the default of DS41_VISION_CACHE_MIB holds as many as a request may have.
+        // With them the prefix is not needed: the default of DS41_VISION_CACHE_MIB holds as many as a request may bring.
         let kept = vision_cache::FeatureCache::new(256 << 20, 0, false, Box::new(|| None));
-        assert!(u64::from(vision::MAX_VISION_TOKENS_PER_REQUEST) * 10_240 <= 256 << 20);
+        assert!(u64::from(vision::MAX_NEW_VISION_TOKENS) * 10_240 <= 256 << 20);
         for cache in [&bare, &kept] {
             cache.activate(b"w");
             let engine = load();
             assert_eq!([30, 60, 90, 120, 127, 128].map(|n| ask(&engine, cache, n)), [30, 30, 30, 30, 7, 1]);
         }
         assert_eq!(ask(&load(), &kept, 128), 0, "without the prefix");
+        let engine = load();
+        assert_eq!([60, 120, 142, 143, 200].map(|n| ask(&engine, &bare, n)), [60, 60, 22, 1, 57]);
+        // Nobody has the conversation any more. Nothing is decoded for a request that cannot fit, and it says what to do.
+        let lost = |n| {
+            let (decoded, rc) = submit(&load(), &bare, n);
+            (decoded, vision::never_fit_text(rc.unwrap_err()).unwrap())
+        };
+        let (decoded, text) = lost(200);
+        assert_eq!(decoded, 0);
+        assert!(text.contains("too many new images") && text.contains("start a new conversation"), "{text}");
+        assert!(lost(129).1.contains("too many new images"));
+        assert!(lost(128).1.contains("need 437 MiB, the server takes 256 MiB at a time"));
+        // The same with all rows at hand, as with a larger DS41_VISION_CACHE_MIB.
+        let large = vision_cache::FeatureCache::new(1 << 30, 0, false, Box::new(|| None));
+        large.activate(b"w");
+        let other = load();
+        assert_eq!([60, 120, 128, 129].map(|n| ask(&other, &large, n)), [60, 60, 8, 1]);
+        assert_eq!(ask(&load(), &large, 128), 0);
+        let (decoded, rc) = submit(&load(), &large, 129);
+        assert!(decoded == 0 && vision::never_fit_text(rc.unwrap_err()).unwrap().contains("too many new images"));
+        // The conversation is still cached: the next message goes through.
+        assert_eq!(ask(&engine, &bare, 201), 1);
     }
 
     /// More pixels than the server takes at a time: 400 with the numbers if this request alone needs them, 503 if others hold them.
@@ -12777,12 +12870,51 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             assert!(r.starts_with("HTTP/1.1 400 ") && r.contains(text) && r.contains("invalid_request_error"), "{r}");
         }
         assert_eq!(vision::outstanding_vision_host_bytes(), 0);
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES).unwrap();
         let r = chat(&one);
-        assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("try again"), "{r}");
+        assert!(r.starts_with("HTTP/1.1 503 ") && r.contains("try again") && r.contains("\r\nRetry-After: 5\r\n"), "{r}");
+        let r = handle_anthropic_messages(&engine, tok, &one, &|| false);
+        assert!(r.starts_with("HTTP/1.1 529 ") && r.contains("\r\nRetry-After: 5\r\n"), "{r}");
         drop(others);
         assert!(chat(&one).starts_with("HTTP/1.1 200 "));
         assert!(chat(&body("never", 75)).starts_with("HTTP/1.1 200 "));
+        // Too many images that nobody has seen: only the last 128 are decoded, of the others the header is read.
+        let cut = |i: usize| {
+            let url = tagged_png_url(&format!("unseen-{i}"));
+            (format!("{}\"", &url[..url.find(',').unwrap() + 1 + 80]), format!("{url}\""))
+        };
+        for (i, seen) in [(0, "too many new images"), (1, "failed to decode PNG/JPEG pixel data")] {
+            let (short, whole) = cut(i);
+            let r = chat(&body("unseen", 129).replacen(&whole, &short, 1));
+            assert!(r.starts_with("HTTP/1.1 400 ") && r.contains(seen), "{i}: {r}");
+        }
+        // Tool results are put in the order of the calls. The new image comes first here and is the last one of the prompt, so it
+        // keeps its pixels, although 128 old ones come behind it in the request.
+        let tool = |id: &str, n: usize| {
+            let urls = (0..n).map(|i| format!(r#"{{"type":"image_url","image_url":{{"url":"{}"}}}}"#, tagged_png_url(&format!("tool-{id}-{i}"))));
+            format!(r#"{{"role":"tool","tool_call_id":"{id}","content":[{}]}}"#, urls.collect::<Vec<_>>().join(","))
+        };
+        let calls = ["a", "b", "c"].map(|id| format!(r#"{{"id":"{id}","type":"function","function":{{"name":"look","arguments":"{{}}"}}}}"#)).join(",");
+        for results in [vec![tool("a", 64)], vec![tool("a", 64), tool("b", 64)], vec![tool("c", 1), tool("a", 64), tool("b", 64)]] {
+            let r = chat(&format!(r#"{{"model":"deepseek-v4.1-flash-1214","max_tokens":1,"messages":[{{"role":"user","content":"look"}},{{"role":"assistant","content":"","tool_calls":[{calls}]}},{}]}}"#, results.join(",")));
+            assert!(r.starts_with("HTTP/1.1 200 "), "{} results: {r}", results.len());
+        }
+        // More images than the engine takes, all three APIs. They are known, so nothing is decoded.
+        let known = vision_cache::global();
+        for i in 0..143 {
+            let raw = vision::parse_data_image_url(&tagged_png_url(&format!("rows-{i}"))).unwrap();
+            let grid = vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 };
+            known.admit(known.source_id(&raw), grid, None);
+        }
+        let many = body("rows", 143);
+        let parts = (0..143).map(|i| format!(r#"{{"type":"input_image","image_url":"{}"}}"#, tagged_png_url(&format!("rows-{i}")))).collect::<Vec<_>>();
+        let input = format!(r#"{{"model":"deepseek-v4.1-flash-1214","store":false,"input":[{{"role":"user","content":[{}]}}]}}"#, parts.join(","));
+        let request = format!("POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{input}", input.len());
+        let mut out = Vec::new();
+        assert!(responses::serve(&engine, tok, responses::store(), false, request, &mut out, &|| false).is_none());
+        for r in [chat(&many), handle_anthropic_messages(&engine, tok, &many, &|| false), String::from_utf8(out).unwrap()] {
+            assert!(r.starts_with("HTTP/1.1 400 ") && r.contains("up to 128 at a time, with 26214 tokens together") && !r.contains("Retry-After"), "{r}");
+        }
         // Images of the conversation that nobody holds any more count as well: 74 known ones and two new ones.
         let bare = vision_cache::FeatureCache::new(0, 0, false, Box::new(|| None));
         bare.activate(b"w");
@@ -12818,7 +12950,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
 
         // A library without ds41_engine_submit_images copies the pixels at once, so all of them must be there.
         let old = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap().without_image_refs();
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES).unwrap();
         let mut images = [vision::resolve_image(vision::parse_data_image_url(&tagged_png_url("old")).unwrap(), &bare).unwrap()];
         let ids = vec![encoding1214::IMAGE_TOKEN_ID; 184];
         let mut go = || engine_submit(&old, &short_req(1, 1), &ids, &mut images, &ffi::Ds41SubmitOpts::default()).0;
@@ -12831,6 +12963,16 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let (rc, _) = engine_submit(&old, &short_req(1, 1), &ids, &mut images, &ffi::Ds41SubmitOpts::default());
         assert!(vision::never_fit_text(rc).unwrap().contains("need 260 MiB"));
         drop(images);
+        // 129 of them never fit, whatever the server takes: the first one has no pixels then.
+        limits::Limits { host_patch_bytes: 512 << 20 }.set();
+        let urls: Vec<_> = (0..129).map(|i| tagged_png_url(&format!("many-{i}"))).collect();
+        let files: Vec<_> = urls.iter().map(|u| vision::data_url_payload(u).unwrap()).collect();
+        let mut images = vision::prepare_images(&files, &bare, &vision::Preparing::new(&|| false, 0)).unwrap();
+        assert!(images[0].patches_f32.is_empty());
+        let (rc, _) = engine_submit(&old, &short_req(1, 1), &ids, &mut images, &ffi::Ds41SubmitOpts::default());
+        assert!(vision::never_fit_text(rc).is_some_and(|text| text.contains("too many new images")), "{rc}");
+        drop(images);
+        limits::Limits { host_patch_bytes: limits::DEFAULT_HOST_PATCH_BYTES }.set();
 
         // DS41_VISION_CACHE_VERIFY=1: cached images bring their pixels, 75 of them at most. Without the ones in the prefix.
         let verify = vision_cache::FeatureCache::new(1 << 30, 0, true, Box::new(|| None));
@@ -12870,7 +13012,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         };
         assert_eq!((compare(0..75, 0, None), compare(0..76, 1, None)), (Ok(()), Ok(())));
         assert!(vision::never_fit_text(compare(0..76, 0, None).unwrap_err().rc()).unwrap().contains("need 260 MiB"));
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES).unwrap();
         assert_eq!(compare(0..1, 0, None), Err(vision::SubmitResolveError::Engine(ffi::DS41_ERR_OOM_FLOOR)));
         drop(others);
         // No job runs for a request that can never fit, and none for an image in the prefix.
@@ -13435,7 +13577,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // The same with other requests that leave room for two images only: the first one is given back for the third.
         let raw = vision::parse_data_image_url(&tagged_png_url("d-2")).unwrap();
         cache.admit(cache.source_id(&raw), vision_cache::Grid { n_vit_h: 39, n_vit_w: 39, n_llm_h: 13, n_llm_w: 13, span_tokens: 184 }, None);
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - 2 * 39 * 39 * 588 * 4).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES - 2 * 39 * 39 * 588 * 4).unwrap();
         let gone = run(3, None, [2, 0, 0], "d");
         // With encoder jobs only the one of the third image runs: the second one still has its pixels, but the first can not come back.
         let raw = vision::parse_data_image_url(&tagged_png_url("j-2")).unwrap();
@@ -13454,7 +13596,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let (small, large) = (39 * 39 * 588 * 4, (g.n_vit_h * g.n_vit_w) as usize * 588 * 4);
         assert!(large > small && large < 2 * small);
         cache.admit(cache.source_id(&tall), g, None);
-        let others = vision::VisionHostReservation::try_reserve(vision::MAX_OUTSTANDING_VISION_HOST_BYTES - small - large).unwrap();
+        let others = vision::VisionHostReservation::try_reserve(limits::DEFAULT_HOST_PATCH_BYTES - small - large).unwrap();
         assert_eq!(run(3, None, [2, 1, 1], "tall"), Ok(()));
         drop(others);
         assert_eq!(vision::outstanding_vision_host_bytes(), 0);
@@ -15197,19 +15339,36 @@ sys.stdout.buffer.write(out.tobytes())
 
     /// Usage of a chat request, streamed and not, whose completion arrives `step` tokens at a time
     /// and ends with finish reason `finish`.
-    fn chat_usage(ids: &[i32], step: usize, finish: u8, extra: &str) -> [JsonVal; 2] {
+    fn chat_usage(ids: &[i32], step: usize, finish: u8, extra: &str) -> [JsonVal; 2] { api_usage("chat/completions", ids, step, finish, extra) }
+
+    /// The same for `/v1/messages`.
+    fn messages_usage(ids: &[i32], step: usize, finish: u8, extra: &str) -> [JsonVal; 2] { api_usage("messages", ids, step, finish, extra) }
+
+    fn api_usage(path: &str, ids: &[i32], step: usize, finish: u8, extra: &str) -> [JsonVal; 2] {
         [true, false].map(|stream| {
             let mut chunks: Vec<(Vec<i32>, Option<u8>)> = ids.chunks(step).map(|c| (c.to_vec(), None)).collect();
             chunks.last_mut().unwrap().1 = Some(finish);
             let backend = ScriptedBackend::from_token_chunks(chunks);
+            // Chat streams count tokens only on request; Anthropic's always do.
+            let opts = if path == "messages" { "" } else { r#","stream_options":{"include_usage":true}"# };
             let req = format!(
-                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
-                 {{\"stream\":{stream},\"max_tokens\":512,\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{extra},\"stream_options\":{{\"include_usage\":true}}}}"
+                "POST /v1/{path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+                 {{\"model\":\"x\",\"stream\":{stream},\"max_tokens\":512,\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{extra}{opts}}}"
             );
             let mut out = Vec::new();
-            assert!(try_serve_openai_chat_live(&backend, default_fallback_tokenizer(), &req, &mut out, &|| false));
+            let tok = default_fallback_tokenizer();
+            let served = if path == "messages" {
+                try_serve_anthropic_messages_live(&backend, tok, &req, &mut out, &|| false)
+            } else {
+                try_serve_openai_chat_live(&backend, tok, &req, &mut out, &|| false)
+            };
+            assert!(served);
             let raw = String::from_utf8(out).unwrap();
             assert_eq!(raw.contains("text/event-stream"), stream, "{raw}");
+            if path == "messages" {
+                // Not in `message_start`, where nothing has been counted yet.
+                assert_eq!(raw.matches("output_tokens_details").count(), 1, "{raw}");
+            }
             let json = if stream {
                 sse_payloads(&raw).into_iter().map(|(_, data)| data).rfind(|d| d.contains("\"usage\"")).unwrap()
             } else {
@@ -15235,25 +15394,34 @@ sys.stdout.buffer.write(out.tobytes())
         let plan = enc("Plan: zażółć 🚀</think>").len();
         let open = ended("Plan").len();
         let stopped = enc("Plan END</think>ok END").len();
-        // (case, tokens, finish reason, request fields, reasoning tokens, completion tokens)
+        // The same requests in Anthropic's terms, where thinking is off unless asked for.
+        let think = r#","thinking":{"type":"enabled","budget_tokens":256}"#;
+        let anth_tools = format!(r#"{think},"tools":[{{"name":"ls","input_schema":{{"type":"object"}}}}]"#);
+        let anth_stop = format!(r#"{think},"stop_sequences":["END"]"#);
+        // (case, tokens, finish reason, request fields, Anthropic request fields, reasoning tokens, completion tokens)
         let cases = [
-            ("closed", ended("Plan: zażółć 🚀</think>Done"), 1, "", plan, plan + "Done".len() + 1),
-            ("empty reasoning", ended("</think>Done"), 1, "", 1, "Done".len() + 2),
-            ("no answer", ended("Plan</think>"), 1, "", open, open + 1),
-            ("limit inside", enc("Plan"), 2, "", "Plan".len(), "Plan".len()),
-            ("limit at the end marker", enc("Plan</think>"), 2, "", open, open),
-            ("EOS inside", ended("Plan"), 1, "", open, open),
-            ("typed marker", [typed.clone(), ended("ok</think>Done")].concat(), 1, "", typed.len() + 3, typed.len() + 8),
-            ("thinking off", ended("Done"), 1, r#","reasoning_effort":"none""#, 0, "Done".len() + 1),
-            ("stop sequence", ended("Plan END</think>ok END tail"), 1, r#","stop":["END"]"#, enc("Plan END</think>").len(), stopped),
-            ("tool call", ended(call), 1, tools, enc("Look</think>").len(), ended(call).len()),
+            ("closed", ended("Plan: zażółć 🚀</think>Done"), 1, "", think, plan, plan + "Done".len() + 1),
+            ("empty reasoning", ended("</think>Done"), 1, "", think, 1, "Done".len() + 2),
+            ("no answer", ended("Plan</think>"), 1, "", think, open, open + 1),
+            ("limit inside", enc("Plan"), 2, "", think, "Plan".len(), "Plan".len()),
+            ("limit at the end marker", enc("Plan</think>"), 2, "", think, open, open),
+            ("EOS inside", ended("Plan"), 1, "", think, open, open),
+            ("typed marker", [typed.clone(), ended("ok</think>Done")].concat(), 1, "", think, typed.len() + 3, typed.len() + 8),
+            ("thinking off", ended("Done"), 1, r#","reasoning_effort":"none""#, "", 0, "Done".len() + 1),
+            ("stop sequence", ended("Plan END</think>ok END tail"), 1, r#","stop":["END"]"#, &anth_stop, enc("Plan END</think>").len(), stopped),
+            ("tool call", ended(call), 1, tools, &anth_tools, enc("Look</think>").len(), ended(call).len()),
         ];
-        for (name, ids, finish, extra, reasoning, completion) in &cases {
+        for (name, ids, finish, extra, anth_extra, reasoning, completion) in &cases {
             for step in [1, 3, ids.len()] {
                 for usage in chat_usage(ids, step, *finish, extra) {
                     let got = usage_num(&usage, &["completion_tokens_details", "reasoning_tokens"]);
                     assert_eq!(got, *reasoning, "{name}, {step} per step: {}", usage.to_json_string());
                     assert_eq!(usage_num(&usage, &["completion_tokens"]), *completion, "{name}, {step} per step");
+                }
+                for usage in messages_usage(ids, step, *finish, anth_extra) {
+                    let got = usage_num(&usage, &["output_tokens_details", "thinking_tokens"]);
+                    assert_eq!(got, *reasoning, "messages: {name}, {step} per step: {}", usage.to_json_string());
+                    assert_eq!(usage_num(&usage, &["output_tokens"]), *completion, "messages: {name}, {step} per step");
                 }
             }
         }
@@ -16795,19 +16963,19 @@ sys.stdout.buffer.write(out.tobytes())
             reasoning_effort: 0,
             thinking_mode: 0,
         };
-        let bad_reserved = ffi::Ds41SubmitOpts {
+        let bad_host_mib = ffi::Ds41SubmitOpts {
             cache_salt_hash: 0,
             ignore_eos: 0,
             flags: 0,
-            reserved: [1, 0],
+            vision_host_mib: 1025,
             min_p: 0.0,
         };
-        assert_eq!(eng.submit_ex(&p, &[10, 20], &bad_reserved).err(), Some(ffi::DS41_ERR_INVALID_ARG));
+        assert_eq!(eng.submit_ex(&p, &[10, 20], &bad_host_mib).err(), Some(ffi::DS41_ERR_INVALID_ARG));
         let bad_ignore = ffi::Ds41SubmitOpts {
             cache_salt_hash: 0,
             ignore_eos: 2,
             flags: 0,
-            reserved: [0; 2],
+            vision_host_mib: 0,
             min_p: 0.0,
         };
         assert_eq!(eng.submit_ex(&p, &[10, 20], &bad_ignore).err(), Some(ffi::DS41_ERR_INVALID_ARG));

@@ -14,7 +14,9 @@ extern "C" {
 // library of different releases refuse each other instead of running with features missing.
 // 4 (v0.20.0): up to 128 images and 26,214 image tokens per request, DS41_IMAGE_SKIPPED also if other images are missing,
 // ds41_engine_set_tokenizer, grammars without the request flag and the capability bit of v0.19.0, min_p of a request.
-#define DS41_ABI_VERSION 4u
+// 5 (v0.20.4): up to 1,024 images per request. The old limits, 128 images and 26,214 image tokens, count only behind the reused
+// prefix, and more of them there give DS41_ERR_IMAGE_DATA. New in ds41_submit_opts_t: vision_host_mib, in bytes that had to be 0.
+#define DS41_ABI_VERSION 5u
 
 // Capability bits negotiated at startup
 #define DS41_CAP_LOSSLESS_0ULP     (1ULL << 0)
@@ -208,7 +210,7 @@ typedef struct ds41_submit_opts_t {
     uint64_t cache_salt_hash;     // 0 = engine default namespace; non-zero = isolated prefix-cache namespace ID
     uint8_t  ignore_eos;          // 1 = do not stop on kEosTokenId; generate until max_tokens
     uint8_t  flags;               // DS41_REQ_FLAG_* bitmask (0 = legacy engine default)
-    uint8_t  reserved[2];         // must be 0
+    uint16_t vision_host_mib;     // MiB of pixels that the caller brings for one request at most, up to 1024. 0 = 256
     float    min_p;               // 0 = off, up to 1. Above 0 only with DS41_CAP_TOKEN_FILTER
 } ds41_submit_opts_t;
 
@@ -290,6 +292,8 @@ ds41_status_t ds41_engine_submit_vl(
 //   - neither: allowed if the image lies entirely inside the reused prefix. Otherwise the submit
 //     fails with DS41_ERR_IMAGE_DATA and result = DS41_IMAGE_NEEDED for every missing image,
 //     DS41_IMAGE_SKIPPED for every image inside the reused prefix (the next submit can leave out its pixels).
+// Up to 128 images may be not SKIPPED, with 26,214 tokens together. With more the submit fails with DS41_ERR_IMAGE_DATA, too,
+// whatever data they have: add up their span_len. The same request fits only if more of it is in the prefix cache.
 // `source_id` identifies the pixels exactly: SHA-256 over the source bytes and the preprocessing
 // identity. It is compared, with position, length and grid, before a cached prefix is reused.
 // All-zero = unknown: the image never matches a cached one.
@@ -543,7 +547,7 @@ static_assert(alignof(ds41_submit_opts_t) == 8, "ds41_submit_opts_t alignment");
 static_assert(offsetof(ds41_submit_opts_t, cache_salt_hash) == 0, "submit_opts cache_salt_hash offset");
 static_assert(offsetof(ds41_submit_opts_t, ignore_eos) == 8, "submit_opts ignore_eos offset");
 static_assert(offsetof(ds41_submit_opts_t, flags) == 9, "submit_opts flags offset");
-static_assert(offsetof(ds41_submit_opts_t, reserved) == 10, "submit_opts reserved offset");
+static_assert(offsetof(ds41_submit_opts_t, vision_host_mib) == 10, "submit_opts vision_host_mib offset");
 static_assert(offsetof(ds41_submit_opts_t, min_p) == 12, "submit_opts min_p offset");
 static_assert(sizeof(ds41_grammar_hooks_t) == 32, "ds41_grammar_hooks_t size");
 static_assert(sizeof(ds41_tokenizer_t) == 24, "ds41_tokenizer_t size");

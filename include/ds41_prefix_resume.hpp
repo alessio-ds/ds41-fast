@@ -918,6 +918,7 @@ struct InflightRequest {
     // Best reuse the parked slots offer: matched tokens and first recomputed position.
     int32_t  parked_tokens = 0;
     int32_t  parked_start = 0;
+    bool     may_hold = true;  // false: only donors that already hold what the plan keeps
 };
 
 inline bool live_donor_eligible(const LiveDonor& d, const InflightRequest& rq) noexcept {
@@ -976,7 +977,7 @@ InflightChoice choose_live_donor(const InflightRequest& rq, const std::vector<Li
             const Plan p = plan_best(rq.level, in);
             if (worth(p)) take(now, InflightAction::kAttach, p, d);
         }
-        if (d.prefilling()) {
+        if (rq.may_hold && d.prefilling()) {
             in.donor_len = d.prompt_len;
             in.lcp = lcp;
             in.prov = predict_prompt_provenance(d.prov, d.prefill_done, d.first_chunk, d.prompt_len, rq.chunk, rq.disp,
@@ -990,6 +991,21 @@ InflightChoice choose_live_donor(const InflightRequest& rq, const std::vector<Li
         return later;
     }
     return now;
+}
+
+// The longest beginning of `rq` that the cache can hold once the running requests have ended, at most: what they share with it,
+// also what they have still to read. The checkpoint at the end of a prompt needs no replay, so it can hold more than any plan above.
+template <class ReuseCap>
+int32_t shared_with_running(const InflightRequest& rq, const std::vector<LiveDonor>& donors, ReuseCap&& reuse_cap) {
+    int32_t best = 0;
+    for (LiveDonor d : donors) {
+        d.waiting = false; // it reads its prompt later
+        if (!live_donor_eligible(d, rq)) continue;
+        const int32_t match = common_prefix_len(d.tokens, static_cast<size_t>(d.prompt_len),
+                                                rq.prompt, static_cast<size_t>(rq.prompt_len));
+        best = std::max(best, std::min(match, static_cast<int32_t>(reuse_cap(d, match))));
+    }
+    return best;
 }
 
 // State of a held request (inactive by default).

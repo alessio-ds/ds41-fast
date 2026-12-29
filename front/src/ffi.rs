@@ -4,7 +4,7 @@ use crate::tokenizer1214::BpeTokenizer1214;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::{Arc, OnceLock};
 
-pub const DS41_ABI_VERSION: u32 = 4;
+pub const DS41_ABI_VERSION: u32 = 5;
 
 /// `library`: its ABI version, if it got far enough to report one.
 pub fn abi_mismatch(library: Option<u32>) -> String {
@@ -169,7 +169,8 @@ pub struct Ds41SubmitOpts {
     pub cache_salt_hash: u64,
     pub ignore_eos: u8,
     pub flags: u8,
-    pub reserved: [u8; 2],
+    /// MiB of pixels that a request brings at most. 0 = 256
+    pub vision_host_mib: u16,
     pub min_p: f32,
 }
 
@@ -178,7 +179,7 @@ impl Ds41SubmitOpts {
         self.cache_salt_hash == 0
             && self.ignore_eos == 0
             && self.flags == 0
-            && self.reserved == [0u8; 2]
+            && self.vision_host_mib == 0
             && self.min_p == 0.0
     }
 }
@@ -189,7 +190,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Ds41SubmitOpts, cache_salt_hash) == 0);
     assert!(std::mem::offset_of!(Ds41SubmitOpts, ignore_eos) == 8);
     assert!(std::mem::offset_of!(Ds41SubmitOpts, flags) == 9);
-    assert!(std::mem::offset_of!(Ds41SubmitOpts, reserved) == 10);
+    assert!(std::mem::offset_of!(Ds41SubmitOpts, vision_host_mib) == 10);
     assert!(std::mem::offset_of!(Ds41SubmitOpts, min_p) == 12);
 };
 

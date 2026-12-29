@@ -120,6 +120,17 @@ inline ds41_status_t worker_advance_prefill_slice_locked(ds41_engine_t* engine, 
     return DS41_OK;
 }
 
+// A fault while a picture waits for its forward: says whether this rank got the command late (the other ranks waited, see
+// late_command_vote_locked), and whether it was busy or stopped before that. "ms ago" counts from the end of that vote and the copy.
+inline void log_staged_picture(const ds41_engine_t* engine) noexcept {
+    std::fprintf(stderr,
+        "[ds41_engine] worker rank=%u: got the picture command %lld ms ago over %s; the look for commands that found it took %lld ms and came %lld ms after the one before\n",
+        engine->cfg.rank, static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - engine->worker_staged_vis_tp).count()),
+        engine->worker_vis_tcp ? "TCP" : "the cables",
+        static_cast<long long>(engine->worker_vis_poll_ms), static_cast<long long>(engine->worker_vis_away_ms));
+}
+
 inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
     int32_t reset_slot_id = -1;
     int32_t spec_k_cmd = 0;
@@ -195,6 +206,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
         staged_vis_rem_ms = (rem > 0LL) ? static_cast<int>(rem) : 0;
         poll_ms = (rem > 0LL) ? std::min<int>(50, staged_vis_rem_ms) : 0;
     }
+    const auto poll_t0 = std::chrono::steady_clock::now();
+    const auto last_poll = std::exchange(engine->worker_poll_tp, poll_t0);
     const WorkerPollStatus ps = engine->cluster.worker_poll_cmd(
         poll_ms, reset_slot_id, spec_k_cmd, slot_ids, token_ids, positions, sample_params, trunc_items,
         has_sp, fwd_flags, prompt_total_len, &bv_reqs, &proposal_scales_u64, &fork_cmd,
@@ -205,6 +218,12 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
         &has_inline_trunc, &has_inline_trunc_fork, &inline_trunc_fork_cmd, draft_k,
         staged_vis_rem_ms);
 
+    if (ps == WorkerPollStatus::CmdVisionChunk) {
+        using std::chrono::milliseconds;
+        engine->worker_vis_away_ms = std::chrono::duration_cast<milliseconds>(poll_t0 - last_poll).count();
+        engine->worker_vis_poll_ms = std::chrono::duration_cast<milliseconds>(std::chrono::steady_clock::now() - poll_t0).count();
+        engine->worker_vis_tcp = engine->cluster.last_worker_cmd_tcp();
+    }
     if (engine->nvme_kv && ps != WorkerPollStatus::Timeout) engine->nvme_kv->writer.note_activity();
     switch (ps) {
         case WorkerPollStatus::Timeout:
@@ -217,6 +236,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - anchor_tp).count();
                 if (elapsed_ms >= static_cast<long long>(active_vis_deadline_ms)) {
+                    if (staged_vis_active) log_staged_picture(engine);
                     std::fprintf(stderr,
                         "[ds41_engine] worker rank=%u FATAL: timed out (%lld ms / limit=%u ms) waiting for %s vision progress (seq=%u sliced=%d)\n",
                         engine->cfg.rank, static_cast<long long>(elapsed_ms), active_vis_deadline_ms,
@@ -259,6 +279,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
                 return ckpt_faulted ? DS41_ERR_INTERNAL : DS41_ERR_NOT_FOUND;
             }
             if (engine->worker_staged_vis_seq != 0u || engine->slice.has_vision_roce_tx) {
+                if (engine->worker_staged_vis_seq != 0u) log_staged_picture(engine);
                 std::fprintf(stderr,
                     "[ds41_engine] worker rank=%u FATAL: unexpected control EOF with staged/active vision transfer (seq=%u)\n",
                     engine->cfg.rank, engine->worker_staged_vis_seq);
@@ -278,6 +299,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine) {
         case WorkerPollStatus::Error:
             if (engine->use_tp4_runtime) engine->tp4_runtime.cancel_pending_async_checkpoint(-1);
             if (engine->worker_staged_vis_seq != 0u) {
+                log_staged_picture(engine);
                 engine->cluster.abort_after_vision_fault();
             }
             engine->worker_staged_vis_seq = 0u;

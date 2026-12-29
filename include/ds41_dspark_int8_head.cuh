@@ -6000,6 +6000,13 @@ __global__ void dspark_p19c_pack_qmix_kernel(
     }
 }
 
+// Where a rank writes its packets. The results of all depths lie in `step_pack` on one rank and in a buffer of their own
+// on more (d_out_all). So on one rank the packets take the gather buffer, which nobody else uses there. In `step_pack`
+// the 56 bytes of a packet of a later depth would overwrite the 16-byte results of the first ones.
+inline ds41::propcal_p19c::DsparkP19cGatherPkt* p19c_local_packets(bool exchanged, void* step_pack, void* gather_pack) noexcept {
+    return static_cast<ds41::propcal_p19c::DsparkP19cGatherPkt*>(exchanged ? step_pack : gather_pack);
+}
+
 // Merge W-rank `DsparkP19cGatherPkt`, compute exact causal `r(s_j)` and `alpha_j`,
 // draw mixed token `d_j` via disjoint `kDomainSamMix`, and update `out_prev_toks` + `d_ctx`
 // BEFORE depth `j + 1` runs! (0-ULP canonical rank order 0..W-1 -> W=1 == W=4!)

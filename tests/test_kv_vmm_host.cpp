@@ -1761,6 +1761,17 @@ static void test_make_room_idle() {
     // Enough, but not the whole spare: every parked prompt goes, and the request is tried again.
     { Box b{4597u, 0u, {45u, 45u, 45u}}; REQ_CHECK(run(b, 4682u, 100u) == MakeRoom::kEnough && b.parked.empty()); }
     { Box b{4700u, 0u, {45u, 45u, 45u}}; REQ_CHECK(run(b, 4682u, 50u) == MakeRoom::kEnough && b.evicts == 1); }
+    { // Three and four ranks: parked chats have filled the RAM up to one slab above the floor, an image needs 90 MiB there.
+        // New chats fill it again between the images, and none of these is refused.
+        constexpr uint64_t kFloor = 3584u, kNeed = kFloor + 90u, kSlab = 45u;
+        Box b{kFloor + 37u, 0u, std::vector<uint64_t>(34u, 2u * kSlab)};
+        for (int image = 0; image < 50; ++image) {
+            const int before = b.evicts;
+            REQ_CHECK(run(b, kNeed, 3u * kSlab + 32u) == MakeRoom::kEnough && b.evicts - before <= 3 && b.free >= kNeed);
+            while (b.free >= kFloor + 2u * kSlab) { b.free -= 2u * kSlab; b.parked.push_back(2u * kSlab); }
+            REQ_CHECK(b.free < kNeed);
+        }
+    }
     // Nothing is dropped when it cannot help.
     { Box b{4000u, 90u, {300u}}; REQ_CHECK(run(b, 4682u, 0u) == MakeRoom::kShort && b.shrinks == 0 && b.evicts == 0); }
     { Box b{4597u, 0u, {45u, 45u}}; REQ_CHECK(run(b, 4682u, 0u, /*known=*/false) == MakeRoom::kShort && b.shrinks == 0); }

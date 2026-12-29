@@ -152,7 +152,9 @@ inline constexpr uint32_t kStartupFlagsValidMask =
 // probabilities of a prompt, all ranks vote that they have the command. An older rank would wait for the data instead.
 // 28: no new command. DS41_DRAFT_VOCAB and DS41_PRE_THINK_CKPT leave no trace in the agreement while they are off, the default
 // with three ranks. So an older rank would join there without a word.
-inline constexpr uint64_t kStartupProtocolRev = 28ULL;
+// 29 (v0.20.4): the commands for pictures and for the log probabilities of a prompt take the RDMA control channel like all others,
+// and the vote behind them frees its room. A mix with an older rank was never run.
+inline constexpr uint64_t kStartupProtocolRev = 29ULL;
 
 // DS41_DSPARK_MOE_M3_PDL & frozen DSpark control startup agreement tag (folded into
 // StartupAgreement proto_fields via FNV-1a). Unconditionally folds the requested flag and

@@ -149,7 +149,7 @@ class EngramShaTests(unittest.TestCase):
         """Three and four nodes load the whole pack. A node without room for it says so before anything starts."""
         (self.work / "proc").mkdir()
         (self.work / "proc/meminfo").write_text(f"MemAvailable: {102400 * 1024} kB\n")
-        for world, rest in ((3, 6512), (4, 3000)):  # three: 512 MiB more, the floor of the engine
+        for world, rest in ((3, 6512), (4, 3512)):  # with 512 MiB more, the floor of the engine
             with self.subTest(world=world):
                 self.make_pack(world)
                 fits = 102400 - rest - 3072
@@ -292,7 +292,7 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.20.3 TP4", out)
+            self.assertIn("v0.20.4 TP4", out)
             self.assertIn("vision=on(zero-copy)", out)
             self.assertEqual(out.count(" --vision "), 4)
             self.assertIn("glp=off", out)
@@ -874,15 +874,16 @@ case "$script" in
         self.assertIn('>>"$LOG"\n      kill -TERM "$PID"', start_src)
 
     def test_engine_floor_above_watchdog_floor(self):
-        """One to three nodes: the engine stops growing 512 MiB above the floor of the watchdog. Four: same floor."""
-        for hosts, engine in (("spark-01", 3584), ("spark-01 spark-02", 3584), ("a b c", 3584), ("a b c d", 3072)):
+        """The engine stops growing 512 MiB above the floor of the watchdog, with any number of nodes."""
+        for hosts in ("spark-01", "spark-01 spark-02", "a b c", "a b c d"):
             out = self.invoke(config=f"DS41_HOSTS=({hosts})\n")
-            self.assertEqual(out.count(f"DS41_MIN_FREE_MIB={engine} "), len(hosts.split()))
+            self.assertEqual(out.count("DS41_MIN_FREE_MIB=3584 "), len(hosts.split()))
             self.assertIn("MemAvailable>=3072 MiB", out)
         out = self.invoke(config="DS41_HOSTS=(spark-01 spark-02)\nDS41_MIN_FREE_MIB=4096\n")
         self.assertEqual(out.count("DS41_MIN_FREE_MIB=4608 "), 2)
         start_src = START.read_text()
         self.assertIn('"DS41_MIN_FREE_MIB=${ENGINE_FLOOR_MIB}"', start_src)
+        self.assertIn('KEEP_MIB=$((MIN_FREE_MIB + 512))\n', start_src)
         self.assertIn('"$WD_TAG" "$PID" "$START" "$FLOOR_MIB" "$LOG"', start_src)
 
     def test_vision_default_on_and_flags(self):
@@ -957,7 +958,8 @@ case "$script" in
         for script, ranks in ((START, 4), (START3, 3)):
             for line, name, val in ((lines[1], "DS41_VISION_DP", "1"),
                                     (lines[2], "DS41_VISION_VIT_MMA", "0"),
-                                    (lines[3], "DS41_VISION_ASYNC", "1")):
+                                    (lines[3], "DS41_VISION_ASYNC", "1"),
+                                    ("DS41_ENV=(DS41_VISION_HOST_MIB=512)", "DS41_VISION_HOST_MIB", "512")):
                 out = self.invoke(script=script, config=line + "\n")
                 self.assertEqual(out.count(f"{name}={val} "), ranks)
                 self.assertEqual(out.count(" --vision "), ranks)
@@ -981,15 +983,16 @@ case "$script" in
                              ("v0.20.0", True), ("v0200", True),
                              ("v0.20.1", True), ("v0201", True),
                              ("v0.20.2", True), ("v0202", True),
-                             ("v0.20.3", False), ("v0203", False), ("v0.21.0", False), ("v0210", False)):
+                             ("v0.20.3", True), ("v0203", True),
+                             ("v0.20.4", False), ("v0204", False), ("v0.21.0", False), ("v0210", False)):
             with self.subTest(version=version):
                 lib = f"libds41_fast-{version}-sm121a-cuda135.so"
                 self.invoke(config=f"DS41_LIB=/opt/{lib}\n")
                 self.assertEqual(f"{older} ({lib})" in self.stderr, old, self.stderr)
         for version, old in (("v0.9.0", True), ("v0190", True), ("v0.20.0", True), ("v0200", True), ("v0.20.2", True),
-                             ("v0202", True), ("v0.20.3", False), ("v0203", False)):
+                             ("v0202", True), ("v0.20.3", True), ("v0203", True), ("v0.20.4", False), ("v0204", False)):
             with self.subTest(server=version):
-                self.invoke(config=f"DS41_SERVE_BIN=/opt/ds41-serve-{version}\nDS41_LIB=/opt/libds41_fast-v0.20.3.so\n")
+                self.invoke(config=f"DS41_SERVE_BIN=/opt/ds41-serve-{version}\nDS41_LIB=/opt/libds41_fast-v0.20.4.so\n")
                 self.assertEqual(f"{older} (ds41-serve-{version})" in self.stderr, old, self.stderr)
         for flag in ("DS41_PREFILL_SRTF", "DS41_C64_COPY_ONLY", "DS41_PREFIX_INFLIGHT_SHARE", "DS41_PREFIX_CLASS_MIN_M",
                      "DS41_PREFIX_MICRO_CONT", "DS41_CSA2_SHARED_BIGM", "DS41_DECODE_M32_FAST",
@@ -1019,7 +1022,7 @@ case "$script" in
     def test_combined_vision_and_glp_dry_run(self):
         # Combined --vision + --glp + --glp-alpha
         out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
-        self.assertIn("v0.20.3 TP4", out)
+        self.assertIn("v0.20.4 TP4", out)
         self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
         self.assertIn("vision=on(zero-copy)", out)
         self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)

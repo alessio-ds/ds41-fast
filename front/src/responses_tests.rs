@@ -633,6 +633,22 @@ fn images_follow_their_reordered_outputs() {
     let sorted = spans(&[call("a"), call("b"), out("a", SMALL), out("b", &big)]);
     assert_ne!(sorted[0], sorted[1]);
     assert_eq!(sorted, spans(&[call("a"), call("b"), out("b", &big), out("a", SMALL)]));
+    // A new image that comes first but stands behind 27 old ones of full HD in the prompt keeps its pixels.
+    let cache = crate::vision_cache::global();
+    cache.activate(b"test-weights");
+    let grid = crate::vision_cache::Grid { n_vit_h: 69, n_vit_w: 122, n_llm_h: 23, n_llm_w: 41, span_tokens: 968 };
+    let old: Vec<_> = (0..27).map(|i| {
+        let raw = format!("an old output {i}").into_bytes();
+        cache.admit(cache.source_id(&raw), grid, None);
+        out("a", &format!("data:image/png;base64,{}", crate::tests::to_base64(&raw)))
+    }).collect();
+    let items: Vec<_> = [call("a"), call("b"), out("b", SMALL)].into_iter().chain(old).collect();
+    let preparing = vision::Preparing::new(&|| false, 0);
+    let c = build_conversation(items.iter().collect(), 0, &r, true, &preparing).unwrap();
+    assert_eq!(c.images.iter().map(|i| i.held_bytes() > 0).collect::<Vec<_>>(), [vec![false], vec![true; 27]].concat());
+    let bad = [call("a"), out("a", SMALL), call("b"), out("b", "data:image/png;base64,AAAA")];
+    let err = build_conversation(bad.iter().collect(), 0, &r, true, &preparing).err().unwrap();
+    assert!(err.starts_with("HTTP/1.1 400 ") && err.contains("input[3].output[0]"), "{err}");
     let items = [call("a"), out("a", SMALL)];
     let gone = build_conversation(items.iter().collect(), 0, &r, true, &vision::Preparing::new(&|| true, 0)).err().unwrap();
     assert!(gone.contains("client disconnected"), "{gone}");

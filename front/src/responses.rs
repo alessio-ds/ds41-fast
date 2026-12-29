@@ -43,7 +43,7 @@ fn error(status: &str, kind: &str, param: Option<&str>, code: Option<&str>, mess
         quoted(param),
         quoted(code)
     );
-    http_json_error(status, &body)
+    if status.starts_with("503") { crate::try_again(status, &body) } else { http_json_error(status, &body) }
 }
 
 fn invalid(param: &str, message: &str) -> String {
@@ -466,8 +466,11 @@ fn check_tool_outputs(items: &[&JsonVal], path: &dyn Fn(usize) -> String) -> Res
 
 struct Conversation<'a> {
     messages: Vec<ChatMessage>,
+    /// The files of the images as they come, and where each of them stands in the request.
+    files: Vec<&'a str>,
+    paths: Vec<String>,
+    /// In the order of the prompt, once all messages are there.
     images: Vec<vision::PreparedImage>,
-    image_tokens: u32,
     vision_enabled: bool,
     preparing: &'a vision::Preparing<'a>,
     /// The last message is an assistant turn that following assistant items extend.
@@ -475,7 +478,7 @@ struct Conversation<'a> {
     ignored_detail: bool,
 }
 
-impl Conversation<'_> {
+impl<'a> Conversation<'a> {
     fn push(&mut self, role: &str, blocks: Vec<ContentBlock>) {
         self.open_turn = role == "assistant";
         let message = ChatMessage { role: role.to_string(), blocks, ..Default::default() };
@@ -491,7 +494,7 @@ impl Conversation<'_> {
         self.messages.last_mut().expect("an open turn has a message")
     }
 
-    fn content(&mut self, content: Option<&JsonVal>, path: &str, images_allowed: bool) -> Result<Vec<ContentBlock>, String> {
+    fn content(&mut self, content: Option<&'a JsonVal>, path: &str, images_allowed: bool) -> Result<Vec<ContentBlock>, String> {
         let parts = match content {
             Some(JsonVal::Str(text)) => {
                 let text = ContentBlock::Text(text.clone());
@@ -516,16 +519,11 @@ impl Conversation<'_> {
                         return Err(unsupported(&path, "Expected 'image_url' with a base64 PNG or JPEG data URL; file_id is not supported"));
                     };
                     self.ignored_detail |= field(part, "detail").is_some_and(|d| d.as_str() != Some("auto"));
-                    // Same decoder, limits and errors as the chat API.
-                    let prepare = || vision::resolve_image_until(vision::data_url_payload(url)?, crate::vision_cache::global(), self.preparing);
-                    let image = crate::add_image(self.vision_enabled, &mut self.images, &mut self.image_tokens, self.preparing, prepare);
-                    blocks.push(image.map_err(|e| {
-                        if crate::vision::is_overload(&e) {
-                            error("503 Service Unavailable", "server_error", Some(&path), None, &e)
-                        } else {
-                            invalid(&path, &e)
-                        }
-                    })?);
+                    // Same limits and errors as the chat API.
+                    let image = crate::add_image(self.vision_enabled, &mut self.files, || vision::data_url_payload(url));
+                    blocks.push(image.map_err(|e| invalid(&path, &e))?);
+                    self.preparing.holds(size_of::<String>() + path.capacity());
+                    self.paths.push(path);
                 }
                 "input_image" => return Err(unsupported(&path, "Images are only supported in user messages and tool outputs")),
                 kind => return Err(unsupported(&path, &format!("Content type '{kind}' is not supported"))),
@@ -535,7 +533,7 @@ impl Conversation<'_> {
         Ok(blocks)
     }
 
-    fn item(&mut self, item: &JsonVal, path: &str) -> Result<(), String> {
+    fn item(&mut self, item: &'a JsonVal, path: &str) -> Result<(), String> {
         match item_type(item) {
             "message" => {
                 let role = str_field(item, "role").unwrap_or("");
@@ -628,7 +626,7 @@ fn reasoning_text(item: &JsonVal, path: &str) -> Result<String, String> {
 
 /// Render the conversation. `known` is the number of leading items that come from the store.
 fn build_conversation<'a>(
-    items: Vec<&JsonVal>,
+    items: Vec<&'a JsonVal>,
     known: usize,
     r: &Request,
     vision_enabled: bool,
@@ -649,8 +647,9 @@ fn build_conversation<'a>(
     check_tool_outputs(&items, &path)?;
     let mut c = Conversation {
         messages: Vec::new(),
+        files: Vec::new(),
+        paths: Vec::new(),
         images: Vec::new(),
-        image_tokens: 0,
         vision_enabled,
         preparing,
         open_turn: false,
@@ -685,8 +684,13 @@ fn build_conversation<'a>(
             .blocks
             .push(ContentBlock::ResponseFormat(schema.prompt_repr().to_string()));
     }
-    let mut unordered: Vec<Option<vision::PreparedImage>> = c.images.drain(..).map(Some).collect();
-    c.images = image_order(&c.messages).into_iter().filter_map(|i| unordered[i].take()).collect();
+    let order = image_order(&c.messages);
+    let files: Vec<_> = order.iter().map(|&i| c.files[i]).collect();
+    // Same decoder and errors as the chat API.
+    c.images = vision::prepare_images(&files, crate::vision_cache::global(), preparing).map_err(|(i, e)| {
+        let path = &c.paths[order[i]];
+        if vision::is_overload(&e) { error("503 Service Unavailable", "server_error", Some(path), None, &e) } else { invalid(path, &e) }
+    })?;
     Ok(c)
 }
 

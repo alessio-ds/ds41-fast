@@ -367,6 +367,7 @@ struct Rank0Ctrl {
     ) {
         return false;
     }
+    static int64_t burst_limit_ms(const StepCmdHeader&) noexcept { return ds41::prefill_ctrl::kBurstTimeoutMs; }
 
 #include "ring4_ctrl_methods.inc"
 
@@ -376,6 +377,7 @@ struct Rank0Ctrl {
     bool rdma_ctrl_enabled_ = true; // agreed at startup
     bool roce_prefill_ctrl_ = false;
     bool tcp_barrier_needed_ = false;
+    bool last_cmd_tcp_ = false;
     uint32_t rdma_tx_seq_ = 0u;
     uint32_t unacked_rdma_ctrl_ = 0u;
     uint64_t ctrl_broadcast_epoch_ = 0u, ctrl_synced_epoch_ = 0u;

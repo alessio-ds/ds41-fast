@@ -21,16 +21,19 @@ pub const VISION_MAX_VIT_DIM: u32 = VISION_MAX_IMAGE_TOKENS * VISION_DOWNSAMPLE_
 pub const VISION_MAX_PATCHES: u64 = 16_384;
 pub const VISION_MIN_PIXELS: u32 = 295_936; // 544 * 544
 
-pub const MAX_IMAGES_PER_REQUEST: usize = 128;
-/// Rows of 10 KiB in the 256 MiB that the engine has for them, and as many as the feature cache holds.
-pub const MAX_VISION_TOKENS_PER_REQUEST: u32 = 26_214;
+pub const MAX_IMAGES_PER_REQUEST: usize = 1024;
+/// Of them so many can lie behind the reused prefix, with so many tokens together: rows of 10 KiB in the 256 MiB that the engine
+/// has for them, and as many as the feature cache holds.
+pub const MAX_NEW_IMAGES: usize = 128;
+pub const MAX_NEW_VISION_TOKENS: u32 = 26_214;
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
-pub const MAX_OUTSTANDING_VISION_HOST_BYTES: usize = 256 * 1024 * 1024; // 256 MiB aggregate cap
 pub const MAX_BASE64_BYTES: usize = 24 * 1024 * 1024; // 24 MiB base64 (~18 MiB raw)
 pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 pub const MAX_IMAGE_PIXELS: u64 = 32_000_000;
 const DECODE_MEM_BUDGET: usize = 192 * 1024 * 1024;
+/// What all decoders together take for a moment: 568 MiB. What goes above the default limit leaves them room.
+pub const DECODING_BYTES: usize = MAX_CONCURRENT_IMAGE_DECODES * (DECODE_MEM_BUDGET + 3 * MAX_IMAGE_PIXELS as usize);
 
 extern "C" {
     fn ds41_img_info(
@@ -53,7 +56,7 @@ extern "C" {
 
 // ============================================================================
 // Watchdog-safe Decode Concurrency Semaphore (max 2 concurrent C decodes, 6 looks into the cache)
-// and Aggregate Outstanding Host Patch Slab Reservation (<= 256 MiB)
+// and Aggregate Outstanding Host Patch Slab Reservation (<= limits::host_patch_bytes, 256 MiB by default)
 // ============================================================================
 
 struct DecodeSemaphore {
@@ -72,16 +75,52 @@ struct DecodePermit(&'static DecodeSemaphore);
 
 /// Front end only: the images of one request alone need more than the budget. This number minus the MiB is the error code.
 const IMAGES_NEVER_FIT: i32 = -1_000_000;
+/// The same: more images behind the reused prefix than the engine takes.
+const TOO_MANY_NEW: i32 = -10_000_000;
+
+/// Can the engine take these images, those behind the reused prefix, at all? If not, the code for `never_fit_text`.
+pub fn new_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
+    let (count, tokens) = images.fold((0, 0), |(n, t), i| (n + 1, t + i.span_tokens));
+    if count > MAX_NEW_IMAGES || tokens > MAX_NEW_VISION_TOKENS { Err(TOO_MANY_NEW) } else { Ok(()) }
+}
+
+/// Prepares the images of a request. `files`: their base64 texts in the order of the prompt. The last one comes first, because only
+/// the last images can be new if the request is to go through: MAX_NEW_IMAGES with MAX_NEW_VISION_TOKENS together. The ones before
+/// them need only their size and identity. So a request never holds more than one with nothing but new images, and no more images
+/// are decoded. An error comes with the index of the image.
+pub fn prepare_images(files: &[&str], cache: &FeatureCache, request: &Preparing) -> Result<Vec<PreparedImage>, (usize, String)> {
+    let (mut images, mut tokens, mut can_be_new) = (Vec::with_capacity(files.len()), 0, true);
+    for (i, file) in files.iter().enumerate().rev() {
+        can_be_new &= images.len() < MAX_NEW_IMAGES;
+        let mut prepare = || {
+            request.check()?;
+            let mut img = if can_be_new { resolve_image_until(file, cache, request)? } else { resolve_size(file, cache, request)? };
+            tokens += img.span_tokens;
+            if can_be_new && tokens > MAX_NEW_VISION_TOKENS {
+                can_be_new = false;
+                img = PreparedImage::from_grid(img.grid(), img.source_id, None, Vec::new())?;
+            }
+            Ok(img)
+        };
+        images.push(prepare().map_err(|err| (i, err))?);
+    }
+    images.reverse();
+    Ok(images)
+}
 
 /// Do the pixels of these images fit into the budget at all? If not, the code for `never_fit_text`.
 pub fn pixels_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Result<(), i32> {
     let bytes: usize = images.map(|i| i.n_vit_h as usize * i.n_vit_w as usize * VISION_PATCH_DIM * 4).sum();
-    if bytes > MAX_OUTSTANDING_VISION_HOST_BYTES { Err(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32) } else { Ok(()) }
+    if bytes > crate::limits::host_patch_bytes() { Err(IMAGES_NEVER_FIT - bytes.div_ceil(1 << 20) as i32) } else { Ok(()) }
 }
 
 pub fn never_fit_text(rc: i32) -> Option<String> {
-    let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), MAX_OUTSTANDING_VISION_HOST_BYTES >> 20);
-    (need > 0).then(|| format!("the pixels of the images in this request need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones"))
+    let old = "Old images of the conversation count again if it is no longer cached, for example after a restart of the server: remove some of them or start a new conversation";
+    if rc == TOO_MANY_NEW {
+        return Some(format!("too many new images for one request: the server reads up to {MAX_NEW_IMAGES} at a time, with {MAX_NEW_VISION_TOKENS} tokens together. Send new images over several turns. {old}"));
+    }
+    let (need, cap) = (IMAGES_NEVER_FIT.saturating_sub(rc), crate::limits::host_patch_bytes() >> 20);
+    (need > 0).then(|| format!("the pixels of the images in this request need {need} MiB, the server takes {cap} MiB at a time: send fewer or smaller ones, or raise DS41_VISION_HOST_MIB on the server. {old}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,7 +279,8 @@ impl<'a> VisionHostGuard<'a> {
 
 impl VisionHostReservation {
     pub fn try_reserve(bytes: usize) -> Result<Self, String> {
-        Self::try_reserve_in(&OUTSTANDING_HOST_PATCH_BYTES, bytes, MAX_OUTSTANDING_VISION_HOST_BYTES)
+        let held = OUTSTANDING_HOST_PATCH_BYTES.load(Ordering::Acquire);
+        Self::try_reserve_in(&OUTSTANDING_HOST_PATCH_BYTES, bytes, free_ram_limit(held, bytes, crate::limits::host_patch_bytes()))
     }
 }
 
@@ -271,9 +311,18 @@ const MAX_PREPARING_BYTES: usize = 2 << 30;
 static PREPARING_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// The limit while `held` bytes are kept: with them MemAvailable stays above `floor`.
-fn kept_file_limit(held: usize, available: Option<u64>, floor: u64, max: usize) -> usize {
+pub(crate) fn kept_file_limit(held: usize, available: Option<u64>, floor: u64, max: usize) -> usize {
     let bytes = available.map_or(0, |a| (held as u64).saturating_add(a).saturating_sub(floor));
     (bytes as usize).clamp(MIN_KEPT_FILE_BYTES, max)
+}
+
+/// The limit for `need` more bytes. Up to 256 MiB, the default of the limits, no look at the free RAM is needed.
+pub fn free_ram_limit(held: usize, need: usize, max: usize) -> usize {
+    if held.saturating_add(need) <= MIN_KEPT_FILE_BYTES {
+        MIN_KEPT_FILE_BYTES
+    } else {
+        kept_file_limit(held, crate::vision_cache::mem_available(), crate::vision_cache::min_free_bytes() + DECODING_BYTES as u64, max)
+    }
 }
 
 /// Room for `need` bytes that a request keeps while it waits. The room is given back when the guard is dropped.
@@ -375,6 +424,13 @@ pub struct ImageGridPlan {
     pub span_tokens: u32,
 }
 
+impl ImageGridPlan {
+    fn grid(&self) -> Grid {
+        let ImageGridPlan { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens, .. } = *self;
+        Grid { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens }
+    }
+}
+
 #[derive(Debug)]
 pub struct PreparedImage {
     /// Empty when `features` are cached or `raw` is kept for a decode on demand.
@@ -404,6 +460,13 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
+    /// Bytes that stay in memory for this request: pixels, file and rows.
+    #[cfg(test)]
+    pub fn held_bytes(&self) -> usize {
+        let rows = [self.features.as_deref(), self.features_out.as_ref()].into_iter().flatten().map(|f| f.bytes() as usize);
+        std::mem::size_of_val(self.patches_f32.as_slice()) + self.raw.bytes.len() + rows.sum::<usize>()
+    }
+
     fn grid(&self) -> Grid {
         Grid {
             n_vit_h: self.n_vit_h,
@@ -597,6 +660,21 @@ pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Prepari
             Ok(img)
         }
     }
+}
+
+/// The size and identity of an image, without rows, pixels or file. Of a new one only the header is read.
+fn resolve_size(base64: &str, cache: &FeatureCache, request: &Preparing) -> Result<PreparedImage, String> {
+    let look = request.place(&LOOKS)?;
+    let raw = look.file(base64)?;
+    let id = if cache.is_active() { cache.source_id(&raw) } else { [0; 32] };
+    let grid = match cache.lookup(&id) {
+        Lookup::Hit(grid, _) | Lookup::Known(grid) => grid,
+        Lookup::Unknown => {
+            let (w, h) = image_size(&raw)?;
+            plan_image_grid_1214(w, h)?.grid()
+        }
+    };
+    PreparedImage::from_grid(grid, id, None, Vec::new())
 }
 
 #[cfg(test)]
@@ -801,6 +879,8 @@ pub fn submit_resolving_with<T>(
         if rc != ffi::DS41_ERR_IMAGE_DATA {
             return Err(SubmitResolveError::Engine(rc));
         }
+        // Nothing to decode if the images behind the reused prefix are too many.
+        new_can_fit(images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED)).map_err(SubmitResolveError::Engine)?;
         // The pixels that the next submit needs: with encoder jobs only those of cached images to compare. Never those of
         // images in the reused prefix.
         let carried = images.iter().filter(|i| i.result != ffi::DS41_IMAGE_SKIPPED).filter(|i| {
@@ -1058,9 +1138,8 @@ fn has_valid_png_or_jpeg_magic(raw: &[u8]) -> bool {
     is_png || is_jpeg
 }
 
-/// Decode raw PNG/JPEG bytes to RGB24 `(width, height, rgb_bytes)`.
-/// Production callers hold a `DecodePermit` across decode + resize.
-pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+/// Width and height of PNG/JPEG bytes, within the limits. Only the header is read.
+fn image_size(raw: &[u8]) -> Result<(u32, u32), String> {
     if raw.is_empty() {
         return Err("empty image data".to_string());
     }
@@ -1087,7 +1166,15 @@ pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String>
     if pixels == 0 || pixels > MAX_IMAGE_PIXELS {
         return Err(format!("image pixel count {pixels} exceeds max {MAX_IMAGE_PIXELS}"));
     }
-    let rgb_len = (pixels as usize)
+    Ok((wu, hu))
+}
+
+/// Decode raw PNG/JPEG bytes to RGB24 `(width, height, rgb_bytes)`.
+/// Production callers hold a `DecodePermit` across decode + resize.
+pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let (wu, hu) = image_size(raw)?;
+    let (w, h) = (wu as c_int, hu as c_int);
+    let rgb_len = (wu as usize * hu as usize)
         .checked_mul(3)
         .ok_or_else(|| "image RGB buffer size overflow".to_string())?;
     let mut rgb = vec![0u8; rgb_len];
@@ -1413,8 +1500,7 @@ fn prepare_image_from_bytes_with_permit(raw: Vec<u8>, decode_permit: DecodePermi
         .ok_or_else(|| "patch buffer size overflow".to_string())?;
     let Ok(host_reservation) = VisionHostReservation::try_reserve(patch_bytes) else {
         // No room now: treated like an image seen before, so submit_resolving_with sees all that the request needs.
-        let ImageGridPlan { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens, .. } = plan;
-        return PreparedImage::from_grid(Grid { n_vit_h, n_vit_w, n_llm_h, n_llm_w, span_tokens }, [0; 32], None, raw);
+        return PreparedImage::from_grid(plan.grid(), [0; 32], None, raw);
     };
     drop(raw);
     let padded = resize_and_pad_rgb(&rgb, w, h, plan.best_width, plan.best_height);
@@ -1601,6 +1687,39 @@ mod tests {
         assert!(got_elig);
         elig_handle.join().unwrap();
         assert_eq!(*sem3.active.lock().unwrap(), 0);
+    }
+
+    /// However many images a request has, it holds what one with 128 images and 26,214 tokens may hold: rows, pixels and files.
+    #[test]
+    fn a_long_conversation_holds_no_more_than_a_request_could_before() {
+        let cache = FeatureCache::new(u64::MAX, 0, false, Box::new(|| None));
+        cache.activate(b"w");
+        // Images that the server has seen, with rows or without. Their files can be anything, because nothing is decoded here.
+        let file = |h: u32, w: u32, rows: bool, i: usize| {
+            let raw = format!("{h} {w} {rows} {i}").into_bytes();
+            let grid = Grid { n_vit_h: h * 3, n_vit_w: w * 3, n_llm_h: h, n_llm_w: w, span_tokens: num_image_tokens(h, w) };
+            let rows = rows.then(|| FeatureBuf::zeroed(grid.span_tokens as usize * FEATURE_DIM).unwrap());
+            cache.admit(cache.source_id(&raw), grid, rows);
+            crate::tests::to_base64(&raw)
+        };
+        let holds = |i: &PreparedImage| i.features.is_some() || !i.raw.bytes.is_empty() || !i.patches_f32.is_empty();
+        // 1,024 small images, 60 of full HD, and both kinds in turns.
+        for (n, shapes, last) in [(1024, [(13, 13); 2], 128), (60, [(23, 41); 2], 27), (300, [(13, 13), (23, 41)], 44)] {
+            for rows in [[false; 2], [n == 60; 2], [false, n == 60]] {
+                let files: Vec<_> = (0..n).map(|i| file(shapes[i % 2].0, shapes[i % 2].1, rows[usize::from(i >= n / 2)], i)).collect();
+                let files: Vec<_> = files.iter().map(String::as_str).collect();
+                let images = prepare_images(&files, &cache, &Preparing::new(&|| false, 0)).unwrap();
+                let ids: Vec<_> = files.iter().map(|f| cache.source_id(&decode_base64(f).unwrap())).collect();
+                assert_eq!(images.iter().map(|i| i.source_id).collect::<Vec<_>>(), ids, "same order");
+                let first = images.iter().position(holds).unwrap();
+                assert!(images[first..].iter().all(holds) && n - first == last, "{n}: from {first}");
+                assert!(new_can_fit(images[first..].iter()).is_ok() && new_can_fit(images[first - 1..].iter()).is_err());
+            }
+        }
+        // An error comes with the place of the image.
+        let bad = [file(13, 13, false, 0), "AAAA".to_string(), file(13, 13, false, 1)];
+        let bad: Vec<_> = bad.iter().map(String::as_str).collect();
+        assert_eq!(prepare_images(&bad, &cache, &Preparing::new(&|| false, 0)).unwrap_err().0, 1);
     }
 
     #[test]

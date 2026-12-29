@@ -939,9 +939,14 @@ public:
     void note_collective_sync() noexcept {
         // Every synchronous 4-rank collective proves all workers have already consumed
         // every prior RDMA and TCP control command in strict FIFO order.
+        note_commands_read();
+        ctrl_synced_epoch_ = ctrl_broadcast_epoch_;
+    }
+    // All workers have read the commands so far, but may still work on the last one or owe an answer: only the room in the
+    // control channel is free again. has_unsynced_broadcast() stays true, so a failed submit still ends the session.
+    void note_commands_read() noexcept {
         unacked_rdma_ctrl_ = 0u;
         tcp_barrier_needed_ = false;
-        ctrl_synced_epoch_ = ctrl_broadcast_epoch_;
     }
     void poison_and_abort_ctrl() noexcept {
         poisoned_ = true;
@@ -2470,6 +2475,31 @@ public:
         return true;
     }
 
+    // An RDMA message would first ask every worker over TCP whether it has read the earlier commands.
+    bool rdma_ctrl_would_wait() const noexcept {
+        return tcp_barrier_needed_ || unacked_rdma_ctrl_ >= ds41::ctrl::kRdmaCtrlCreditWindow;
+    }
+
+    // The command in tx_cmd_buf_: a picture, the forward behind it, a shared encode or the log probabilities of a prompt.
+    // All ranks vote behind it for a limited time, and DS41_PEERS may be a Wi-Fi network. So it takes the cables like every
+    // other command, and TCP only without an RDMA control channel or if it would have to wait there.
+    bool broadcast_late_ctrl_packet(int64_t tcp_limit_ms) {
+        const auto tx_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(tcp_limit_ms);
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/rdma_ctrl_would_wait(), &tx_dl,
+                                     /*allow_burst=*/true);
+    }
+
+    // How long a worker waits for the rest of a burst that begins with `cmd`, and at most rank 0 for the card to send one
+    // message of it. A command of broadcast_late_ctrl_packet() gets the time of its caller, because the vote behind it waits
+    // for a late rank, too.
+    static int64_t burst_limit_ms(const StepCmdHeader& cmd) noexcept {
+        if (cmd.op == CMD_VISION_CHUNK || cmd.op == CMD_VISION_ENCODE ||
+            (cmd.op == CMD_FORWARD && (cmd.flags & kFwdFlagHasVisionChunk) != 0u)) {
+            return ds41::vision_roce::kVisionStagedForwardDeadlineMs;
+        }
+        return cmd.op == CMD_PROMPT_LOGPROBS ? ds41::kv_vmm::kDefaultTxTimeoutMs : ds41::prefill_ctrl::kBurstTimeoutMs;
+    }
+
     // One message in one control slot to every worker. Returns once all sends have completed, so `msg` can be
     // reused. `cmd` is the command it belongs to, for the log: `msg` itself or, in a burst, the whole command.
     bool send_rdma_ctrl_message(
@@ -2479,12 +2509,16 @@ public:
         size_t cmd_len,
         const std::chrono::steady_clock::time_point* deadline
     ) {
+        // The card may report a message late, too: a command with more time than the usual 5 s has it here as well.
+        StepCmdHeader head{};
+        if (cmd_len >= sizeof(head)) std::memcpy(&head, cmd, sizeof(head));
+        const long long limit_ms = burst_limit_ms(head);
         auto rdma_wait_ms = [&]() noexcept -> int {
-            if (!deadline) return 5000;
+            if (!deadline) return static_cast<int>(ds41::prefill_ctrl::kBurstTimeoutMs);
             const auto now = std::chrono::steady_clock::now();
             if (now >= *deadline) return 0;
             const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now).count();
-            return static_cast<int>(std::min<long long>(5000LL, std::max<long long>(1LL, rem)));
+            return static_cast<int>(std::min<long long>(limit_ms, std::max<long long>(1LL, rem)));
         };
         const uint32_t seq = rdma_tx_seq_;
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
@@ -2540,8 +2574,7 @@ public:
         const std::chrono::steady_clock::time_point* deadline
     ) {
         const auto t0 = std::chrono::steady_clock::now();
-        auto burst_dl = t0 + std::chrono::milliseconds(ds41::prefill_ctrl::kBurstTimeoutMs);
-        if (deadline && *deadline < burst_dl) burst_dl = *deadline;
+        const auto burst_dl = deadline ? *deadline : t0 + std::chrono::milliseconds(ds41::prefill_ctrl::kBurstTimeoutMs);
         if (!ds41::prefill_ctrl::send_burst(
                 cmd, len, rdma_ctrl_max_payload(), rdma_tx_seq_, tx_burst_frame_,
                 [&](const void* frame, size_t frame_len) {
@@ -2709,9 +2742,8 @@ public:
                        (paired_32k ? sizeof(WirePaired32k) : 0u) +
                        (cold_shield ? sizeof(*cold_shield) : 0u) +
                        (layer_major ? sizeof(*layer_major) : 0u);
-        // Vision-bearing forwards MUST travel over the exact same TCP FIFO as
-        // CMD_VISION_CHUNK so RDMA ctrl can NEVER overtake staged state!
-        const bool force_tcp = has_vis_seq;
+        // Behind a picture that went over TCP and that no vote has confirmed yet, this command takes TCP, too.
+        const bool force_tcp = has_vis_seq && rdma_ctrl_would_wait();
         ds41::prefill_run::TxPlan run{};
         if (pair_run) {
             const bool rdma = rdma_ctrl_state() == ds41::ctrl::RdmaCtrlState::ActiveHealthy;
@@ -2812,11 +2844,8 @@ public:
             p += sizeof(*layer_major);
         }
 
-        if (force_tcp) {
-            const auto tx_dl = std::chrono::steady_clock::now() +
-                std::chrono::milliseconds(has_vis_seq ? int64_t{ds41::vision_roce::kVisionStagedForwardDeadlineMs}
-                                                      : ds41::kv_vmm::kDefaultTxTimeoutMs);
-            if (!broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl)) return false;
+        if (has_vis_seq) {
+            if (!broadcast_late_ctrl_packet(ds41::vision_roce::kVisionStagedForwardDeadlineMs)) return false;
         } else if (!broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/false,
                                           /*deadline=*/nullptr, /*allow_burst=*/true)) {
             return false;
@@ -3289,9 +3318,7 @@ public:
         tx_cmd_buf_.resize(sizeof(hdr) + payload_bytes);
         std::memcpy(tx_cmd_buf_.data(), &hdr, sizeof(hdr));
         std::memcpy(tx_cmd_buf_.data() + sizeof(hdr), target_ids, payload_bytes);
-        const auto tx_dl = std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(ds41::kv_vmm::kDefaultTxTimeoutMs);
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
+        return broadcast_late_ctrl_packet(ds41::kv_vmm::kDefaultTxTimeoutMs);
     }
 
     bool broadcast_block_verify(
@@ -3384,6 +3411,14 @@ public:
         return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
     }
 
+    // Before a command with `bytes` of data that the workers answer: takes the memory for it and a held-back truncate. So bad_alloc
+    // comes while nobody owes an answer, and the session goes on.
+    void reserve_answered_command(size_t bytes) {
+        constexpr size_t kHeaders = 4096u;
+        tx_cmd_buf_.reserve(kHeaders + bytes);
+        tx_sync_buf_.reserve(sizeof(StepCmdHeader) + kHeaders + bytes);
+    }
+
     // DS41_VISION_TP + DS41_VISION_ROCE_BCAST: control-plane metadata for Direct-MR RoCE patch broadcast.
     bool broadcast_vision_encode_roce_meta(
         uint32_t n_vit_h,
@@ -3412,9 +3447,7 @@ public:
         std::memcpy(p, &ehdr, sizeof(ehdr));
         p += sizeof(ehdr);
         std::memcpy(p, &whdr, sizeof(whdr));
-        const auto tx_dl = std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(ds41::vision_roce::kVisionStagedForwardDeadlineMs);
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
+        return broadcast_late_ctrl_packet(ds41::vision_roce::kVisionStagedForwardDeadlineMs);
     }
 
     // DS41_VISION_DP: announce the image batch to all workers, then send each worker the BF16 patches of its own
@@ -3576,8 +3609,8 @@ public:
     }
 
     // WH-10: Control-plane metadata + positions packet for RoCE-backed CMD_VISION_CHUNK.
-    // Preserves strict TCP FIFO ordering ahead of CMD_FORWARD while moving the BF16 payload
-    // onto the registered Direct-MR RoCE ring!
+    // The BF16 payload goes over the registered Direct-MR RoCE ring, this command ahead of it over the RDMA
+    // control channel (broadcast_late_ctrl_packet). The CMD_FORWARD behind it never overtakes it.
     bool broadcast_vision_chunk_roce_meta(
         const uint32_t* positions,
         uint32_t num_rows,
@@ -3604,9 +3637,7 @@ public:
         std::memcpy(p, &whdr, sizeof(whdr));
         p += sizeof(whdr);
         std::memcpy(p, positions, pos_bytes);
-        const auto tx_dl = std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(ds41::vision_roce::kVisionStagedForwardDeadlineMs);
-        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size(), /*force_tcp=*/true, &tx_dl);
+        return broadcast_late_ctrl_packet(ds41::vision_roce::kVisionStagedForwardDeadlineMs);
     }
 
 #if defined(DS41_RING_HAS_BCAST_ROOT0_BYTES)
@@ -3751,6 +3782,7 @@ public:
     const std::vector<uint16_t>& last_worker_vis_encode_patches() const noexcept { return worker_vis_encode_patches_bf16_; }
     const std::vector<ds41::vision_dp::WireVisionEncodeHeader>& last_worker_vis_dp_batch() const noexcept { return worker_vis_dp_batch_; }
     void release_worker_vis_encode_patches() noexcept { std::vector<uint16_t>().swap(worker_vis_encode_patches_bf16_); }
+    bool last_worker_cmd_tcp() const noexcept { return last_cmd_tcp_; }
     uint32_t last_worker_fwd_vis_seq() const noexcept { return worker_fwd_vis_seq_; }
     WirePrefillSlice last_worker_prefill_slice() const noexcept { return worker_prefill_slice_; }
     WirePaired32k last_worker_paired_32k() const noexcept { return worker_paired_32k_; }
@@ -4695,9 +4727,13 @@ public:
 
         auto consume_rdma_pkt = [&](const uint8_t* pkt, size_t pkt_len) -> WorkerPollStatus {
             ctrl_spin_active_ = true;
+            last_cmd_tcp_ = false;
             if (roce_prefill_ctrl_ && ds41::prefill_ctrl::is_burst_frame(pkt, pkt_len)) {
-                const auto burst_dl = std::chrono::steady_clock::now() +
-                    std::chrono::milliseconds(ds41::prefill_ctrl::kBurstTimeoutMs);
+                StepCmdHeader cmd{}; // the first frame begins with it
+                if (pkt_len >= sizeof(ds41::prefill_ctrl::BurstFrameHdr) + sizeof(cmd)) {
+                    std::memcpy(&cmd, pkt + sizeof(ds41::prefill_ctrl::BurstFrameHdr), sizeof(cmd));
+                }
+                const auto burst_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(burst_limit_ms(cmd));
                 if (!ds41::prefill_ctrl::recv_burst(
                         rx_burst_, rdma_ctrl_sync_.rdma_rx_seq, pkt, pkt_len, rdma_ctrl_max_payload(),
                         poll_rdma_ctrl, rdma_msg_consumed,
@@ -4830,6 +4866,7 @@ public:
                     }
                     continue;
                 }
+                last_cmd_tcp_ = true;
                 return parse_ctrl_cmd_body(
                     hdr, reader, out_slot_id, out_spec_k, out_slots, out_tokens, out_positions,
                     out_sample_params, out_trunc_items, out_has_sp, out_fwd_flags, out_prompt_total_len,
@@ -10780,6 +10817,7 @@ private:
     uint32_t rdma_tx_seq_ = 0u;
     uint32_t unacked_rdma_ctrl_ = 0u;
     bool tcp_barrier_needed_ = false;
+    bool last_cmd_tcp_ = false; // worker: how its last command came
     bool roce_prefill_ctrl_ = false;         // DS41_ROCE_PREFILL_CTRL, same on all ranks (startup agreement)
     bool roce_prefill_burst_logged_ = false;
     std::vector<uint8_t> tx_burst_frame_;    // rank 0: the frame being sent

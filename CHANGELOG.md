@@ -1,10 +1,28 @@
 # Changelog
 
-## Unreleased
+## v0.20.4 — 2026-12-28
+
+Repairs, above all for long chats with pictures. Nothing in this version is meant to make answers faster or slower.
+
+**Pictures**
+
+- **Long chats with many pictures go on** (issue&nbsp;[#87](https://github.com/knapcio/ds41-fast/issues/87) by `@trevtravtrev`): the limits of 128 pictures and 26,214 image tokens now count only new pictures. Old ones in the prefix cache are free, up to 1,024 in a chat. After a restart of the server they count again, and the error says what to do ([limits](docs/vision.md#guardrails--limits)).
+- **More new pictures in one request:** the memory for their pixels (256&nbsp;MiB) can be raised with `DS41_VISION_HOST_MIB` ([how](docs/vision.md#more-new-images-at-one-moment)). Asked for by `@Muwahhidun` ([#79](https://github.com/knapcio/ds41-fast/issues/79)).
 
 **Fixed**
 
+- **Pictures normally no longer wait for the network of `DS41_PEERS`.** Their commands, and those for the log probabilities of a prompt, now use the cables on two and three Sparks and on a ring of four ([exceptions](docs/switchless-ring.md#wired-200g-control-plane-ds41_peers)). **Four Sparks on a switch** still send pictures and the prompt behind them over that network, unless you turn on `DS41_VISION_ROCE_BCAST=1` ([how](docs/tp4.md#pictures-behind-a-switch)). Before, one that reached a Spark more than 30&nbsp;s late stopped the engine. This may be the cause of [#80](https://github.com/knapcio/ds41-fast/issues/80) (reported by `@Muwahhidun`), which is not proven. The logs now show waits of one second or more for such a command. If a Spark then loses the connection or waits in vain for the prompt behind a picture, its log also says how the command of the picture came and how long ago that Spark was done with it, which leaves out a wait for the other Sparks before that.
 - **Sorted memory with kernel 7.0 and driver 580:** three of four Sparks threw the sorting away, because the kind of 2.6 to 5.0% of the memory pages stayed unclear and 2% was the limit. Now it counts whether enough pages of a known kind are there for the weights ([`DS41_PAGE_KINDS`](docs/tuning.md#ds41_page_kinds)). As on all sorted machines, 0.3 to 0.5&nbsp;GiB less stay free then on four Sparks. Sorting decides only where the weights lie, not what they are: on one Spark three test texts were the same as with v0.20.3.
+- **Three and four Sparks, a new picture that never got in:** when stored conversations had filled the memory, every new picture got HTTP `503`, also on an idle server. It now drops as many of them as the picture needs, as with one and two Sparks. Not yet with `DS41_VISION_ASYNC=1`, which is off by default.
+- **Four Sparks, stored conversations and the watchdog:** they could fill the memory down to the limit at which the watchdog stops the server (`DS41_MIN_FREE_MIB`). Now 512&nbsp;MiB stay free between the two, as on one to three Sparks. With the default settings and 23&nbsp;GB free after the start the limit is never reached.
+- **Two to four Sparks with `DS41_KV_VMM=0`** (not the default): a request that continued a stored conversation and then found too little memory could stop the engine. Now only that request fails, as long as all Sparks can undo it together.
+- **`DS41_SPEC_VERIFY_MODE=token`, `block` and `c1_block` on one Spark:** the first request with a temperature stopped the engine (`token id -2013235812 is outside the vocabulary`), in v0.19.0 to v0.20.3. The default `gumbel` and two to four Sparks were not affected.
+
+**Changed**
+
+- **`/v1/messages`** counts the thinking in `usage.output_tokens_details.thinking_tokens`, as Anthropic's API does. It counts the first thinking section of an answer, up to `</think>`. Thanks to Julien Malka, `@JulienMalka` ([#83](https://github.com/knapcio/ds41-fast/pull/83)).
+
+**Upgrade:** stop all Sparks, replace the server **and** the library on all of them, renew `scripts/`, then start ([steps](docs/running.md#upgrading-to-v0204)). The packs and settings stay the same. Mixed versions refuse to start. On four Sparks the start now asks for 512&nbsp;MiB more free memory ([if it is refused](docs/running.md#upgrading-to-v0204)).
 
 ## v0.20.3 — 2026-12-28
 

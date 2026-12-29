@@ -50,7 +50,7 @@ Without `SPARKNET_DIR` you get the stock switched library, with no Sparknet code
 
 ### Wired 200G control plane (`DS41_PEERS`)
 
-While the server runs, prompts and answers use the cables. Only pictures and log probabilities of a prompt still go over the management network. The masks of a [JSON schema](tuning.md#ds41_json_schema) do so only with `DS41_RDMA_CTRL=0` or `DS41_ROCE_PREFILL_CTRL=0`.
+While the server runs, prompts, answers and pictures use the cables. With the default settings, the commands for pictures and for the log probabilities of a prompt can still take the management network when too many earlier control messages wait unconfirmed, which is rare. They do so always with `DS41_RDMA_CTRL=0` or if the control channel over the cables could not be set up at the start, and long ones, as well as long masks of a [JSON schema](tuning.md#ds41_json_schema), with `DS41_ROCE_PREFILL_CTRL=0`. **Four Sparks on a switch** send every picture and the prompt behind it over the management network, unless `DS41_VISION_ROCE_BCAST=1` is set ([details](tp4.md#pictures-behind-a-switch)). On a ring, the pictures themselves, and at times the commands behind them, use it with `DS41_VISION_DP=1` or `DS41_RING4_VISION_ROCE=0` (on two Sparks `DS41_TP2_VISION_ROCE=0`, on three `DS41_TP3_VISION_ROCE=0`), and with `DS41_VISION_TP=1` or a `--shard-vision` pack the replies of the other Sparks do.
 
 On Wi-Fi one message can take 0.3&nbsp;s, and more than a second when a packet is lost. Up to v0.19.0 new prompts waited for it too: when all 64 slots held conversations, when the KV pool grew, and after a pause of two seconds or more.
 

@@ -1031,7 +1031,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
 
         const size_t step_bytes       = static_cast<size_t>(bc) * sizeof(dspark_int8::DsparkStepOut);
         const size_t p19c_pkt_bytes   = static_cast<size_t>(bc) * sizeof(ds41::propcal_p19c::DsparkP19cGatherPkt);
-        auto* d_p19c_pkt_local        = static_cast<ds41::propcal_p19c::DsparkP19cGatherPkt*>(d_dspark_step_pack_);
+        auto* d_p19c_pkt_local        = dspark_int8::p19c_local_packets(tp4_ring_mode, d_dspark_step_pack_, d_dspark_gather_pack_);
         auto* d_p19c_pkt_gather       = static_cast<ds41::propcal_p19c::DsparkP19cGatherPkt*>(d_dspark_gather_pack_);
         static_assert(sizeof(ds41::propcal_p19c::DsparkP19cGatherPkt) <= sizeof(ds41::gumbel_top8::RankTop12LseCand),
                       "DsparkP19cGatherPkt must fit inside existing step_pack/gather_pack buffers");

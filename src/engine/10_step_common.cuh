@@ -2455,19 +2455,30 @@ struct KvVmmRing {
     void set_wait_ms(int64_t ms) noexcept { engine->cluster.set_host_wait_ms(ms); }
 };
 
-// Every rank has a command that always goes over TCP: a picture, the forward behind it, a shared encode or the log
+// Every rank has a command that may go over TCP: a picture, the forward behind it, a shared encode or the log
 // probabilities of a prompt. On a Wi-Fi network TCP can stop for seconds, while the ring gives up after 5 s. So all ranks
 // meet here, over the cables, before anything waits on the ring. `tcp_picture`: rank 0
 // sends the picture itself over TCP, to one worker after another, and the first one waits here for the others.
+// A rank that comes after the limit still finds the votes of the others and goes on alone, one ring operation ahead.
 inline bool late_command_vote_locked(ds41_engine_t* engine, bool tcp_picture = false) noexcept {
     if (!engine->cluster.is_active()) return true;
     bool all = false;
+    const auto t0 = std::chrono::steady_clock::now();
     engine->cluster.set_host_wait_ms(tcp_picture ? ds41::vision_roce::kVisionLegacyStagedForwardDeadlineMs
                                                  : ds41::vision_roce::kVisionStagedForwardDeadlineMs);
     const bool ok = engine->tp4_runtime.vote_all_ranks(true, &all, /*work_queued=*/true) && all;
     engine->cluster.set_host_wait_ms(0);
-    if (!ok) std::fprintf(stderr, "[ds41_engine] rank=%u: not every rank has the command of rank 0\n", engine->cfg.rank);
-    return ok;
+    const auto waited = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count());
+    if (!ok) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u: not every rank has the command of rank 0 (waited %lld ms)\n", engine->cfg.rank, waited);
+        return false;
+    }
+    if (waited >= 1000) { // the late rank is the one without this line
+        std::fprintf(stderr, "[ds41_engine] rank=%u: waited %lld ms until every rank had the command of rank 0\n", engine->cfg.rank, waited);
+    }
+    if (engine->cfg.rank == 0) engine->cluster.note_commands_read(); // not a finished command: a shared encode still owes its replies
+    return true;
 }
 
 // Every rank, behind its own part of an eviction with a tx_id: the GPU has finished the reset, then all ranks vote on the ring
@@ -2573,9 +2584,11 @@ inline bool evict_parked_slot_lockstep_locked(ds41_engine_t* engine, int32_t slo
 // Reset `slot_id` in lockstep across all ranks, using the worker-acknowledged VMM eviction
 // protocol on rank 0 when DS41_KV_VMM=1 so worker reset failures are observed AND collective
 // sync epoch advances cleanly (allowing request-local OOM recovery without faulting the cluster!).
+// DS41_KV_VMM=0: the reset with a vote, for the same reason.
 inline bool reset_slot_vmm_ack_or_lockstep_locked(ds41_engine_t* engine, int32_t slot_id) {
-    if (engine->kv_vmm_enabled && engine->cluster.is_active() && engine->cfg.rank == 0) {
-        return evict_parked_slot_lockstep_locked(engine, slot_id);
+    if (engine->cluster.is_active() && engine->cfg.rank == 0) {
+        return engine->kv_vmm_enabled ? evict_parked_slot_lockstep_locked(engine, slot_id)
+                                      : reset_slot_verified_lockstep_locked(engine, slot_id);
     }
     return reset_slot_lockstep_locked(engine, slot_id);
 }
@@ -3004,9 +3017,10 @@ inline bool kv_vmm_shrink_tick_locked(ds41_engine_t* engine, bool force_now = fa
     return kv_vmm_apply_sync_locked(engine, cmd, slabs);
 }
 
-// Rank 0, after an image was refused for lack of RAM: on an idle server parked prompts must not keep out the vision
-// weights. kEnough: the same request can be tried again.
-inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine, uint64_t need_avail_mib) {
+// Rank 0, after an image was refused for lack of RAM: on an idle server parked prompts must not keep out images, nor on
+// one and two ranks the vision weights. Every rank drops the same prompts and unmaps the same slabs, and confirms it.
+// kEnough: the same request can be tried again. `keep_slot` stays parked (-1: none).
+inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine, uint64_t need_avail_mib, int32_t keep_slot) {
     using ds41::kv_vmm::MakeRoom;
     if (!engine->kv_vmm_enabled || engine->cfg.rank != 0 || !engine->use_tp4_runtime ||
         !engine->tp4_runtime.is_initialized() || !engine->reqs.empty() || engine->slice.active()) {
@@ -3029,7 +3043,7 @@ inline ds41::kv_vmm::MakeRoom make_room_for_vision_locked(ds41_engine_t* engine,
         },
         [&] { return kv_vmm_shrink_tick_locked(engine, /*force_now=*/true, need_avail_mib + spare_mib); },
         [&]() -> int {
-            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(-1);
+            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(keep_slot);
             if (victim < 0) return 0;
             if (!evict_parked_slot_lockstep_locked(engine, victim)) return -1;
             ++dropped;

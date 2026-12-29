@@ -49,7 +49,7 @@
 #   DS41_MAX_MODEL_LEN    Per-request context, 1024..1048576 and <= KV tokens (default: 1048576)
 #   DS41_PORT             Rank-0 loopback HTTP port on 127.0.0.1 (default: 8199)
 #   DS41_MIN_FREE_MIB     MemAvailable floor in MiB (>= 3072, default 3072): preflight refuses to start below it and the
-#                         watchdog stops a server that stays below it. With 1 to 3 nodes the engine keeps 512 MiB more.
+#                         watchdog stops a server that stays below it. The engine keeps 512 MiB more.
 #   DS41_ENGRAM_SAFETY_FLOOR_MIB  Post-runtime Engram reserve (>= 3072, default 4096, TP=1 and 2: 3072)
 #   DS41_VISION           Enable native 1214 Vision on all ranks (0|1; default: 1)
 #   DS41_VISION_PACK      Optional external vision_1214.ds41 override on rank 0 (requires DS41_VISION=1)
@@ -77,7 +77,7 @@
 
 set -euo pipefail
 
-VERSION="v0.20.3"
+VERSION="v0.20.4"
 SCRIPT_NAME="$(basename "$0")"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)"
 HTTP_BIND_HOST="127.0.0.1"
@@ -269,9 +269,8 @@ if [[ "$DS41_VISION" == 0 && -n "$DS41_VISION_PACK" ]]; then
 fi
 
 DS41_MIN_FREE_MIB="${DS41_MIN_FREE_MIB:-3072}"
-# One to three nodes run close to the floor. There the engine stops growing KV before the watchdog has to act.
-ENGINE_FLOOR_MARGIN_MIB=0
-if (( WORLD_SIZE < 4 )); then ENGINE_FLOOR_MARGIN_MIB=512; fi
+# The engine stops growing KV before the watchdog has to act.
+ENGINE_FLOOR_MARGIN_MIB=512
 DS41_PREBOOT_COMPACT="${DS41_PREBOOT_COMPACT:-1}"
 DS41_VERIFY_ENGRAM="${DS41_VERIFY_ENGRAM:-1}"
 DS41_CUDA_LIB_DIR_EXPLICIT=0
@@ -582,9 +581,9 @@ warn_legacy_config() {
   local old_bins=() p base check_base
   for p in "$DS41_LIB" "$DS41_SERVE_BIN"; do
     base="$(basename "$p")"
-    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.20.2 check.
+    # Strip transport tags like -sparknet-v080 so they do not trip the ds41-fast v0.6..v0.20.3 check.
     check_base="$(printf '%s' "$base" | sed -E 's/sparknet[-_]v[0-9]+(\.[0-9]+)*//g')"
-    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-9]|v0\.20\.[0-2]|v0[6-9]0|v01[0-9]|v020[0-2]) ]]; then
+    if [[ "$check_base" =~ (v0\.[6-9]|v0\.1[0-9]|v0\.20\.[0-3]|v0[6-9]0|v01[0-9]|v020[0-3]) ]]; then
       old_bins+=("$base")
     fi
   done
@@ -903,8 +902,9 @@ A="$(avail_mib)"
 if [ "$WORLD_SIZE" -ge 3 ]; then # the whole pack goes into memory. Too little would only show when the watchdog ends the server while it loads.
   PACK_BYTES="$(stat -L -c %s "$PACK_DIR/rank$RANK.ds41")" || fail "cannot stat $PACK_DIR/rank$RANK.ds41"
   PACK_MIB=$((PACK_BYTES / 1048576))
-  # REST_MIB is a careful minimum for the rest of the start (default settings take 10.5 and 6.3 GiB). On three nodes the engine keeps 512 MiB more free than the watchdog.
-  if [ "$WORLD_SIZE" = 3 ]; then REST_MIB=6000; KEEP_MIB=$((MIN_FREE_MIB + 512)); else REST_MIB=3000; KEEP_MIB=$MIN_FREE_MIB; fi
+  # REST_MIB is a careful minimum for the rest of the start (default settings take 10.5 and 6.3 GiB). The engine keeps 512 MiB more free than the watchdog.
+  if [ "$WORLD_SIZE" = 3 ]; then REST_MIB=6000; else REST_MIB=3000; fi
+  KEEP_MIB=$((MIN_FREE_MIB + 512))
   [ "$A" -ge $((PACK_MIB + REST_MIB + KEEP_MIB)) ] \
     || fail "MemAvailable $A MiB is too little: the pack takes $PACK_MIB MiB, the rest of the start $REST_MIB MiB, and $KEEP_MIB MiB stay free (DS41_MIN_FREE_MIB=$MIN_FREE_MIB)"
 fi

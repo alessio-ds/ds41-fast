@@ -354,9 +354,7 @@ ds41_status_t ds41_engine_prompt_logprobs_ex(
     if (!engine || !prompt_tokens || prompt_len == 0u || !out_logprobs) return DS41_ERR_INVALID_ARG;
     if (opts) {
         if (opts->ignore_eos > 1u) return DS41_ERR_INVALID_ARG;
-        for (size_t i = 0u; i < sizeof(opts->reserved); ++i) {
-            if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
-        }
+        if (opts->vision_host_mib > 1024u) return DS41_ERR_INVALID_ARG;
     }
     const bool engine_glp_active =
         engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;
@@ -414,9 +412,7 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
     if (!engine || !params || (!prompt_tokens && prompt_len > 0)) return DS41_ERR_INVALID_ARG;
     if (opts) {
         if (opts->ignore_eos > 1u) return DS41_ERR_INVALID_ARG;
-        for (size_t i = 0u; i < sizeof(opts->reserved); ++i) {
-            if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
-        }
+        if (opts->vision_host_mib > 1024u) return DS41_ERR_INVALID_ARG;
     }
     const bool engine_glp_active =
         engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u;
@@ -477,13 +473,18 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
             }
         }
         bool have_data = true;
+        ds41::vision::NewImages fresh{};
         for (size_t i = 0u; i < num_images; ++i) {
             auto& im = images[i];
             const size_t elems = mock_feature_elems(im);
             im.result = 0u;
             if (static_cast<size_t>(marks[i].end()) <= lcp) {
                 im.result = DS41_IMAGE_SKIPPED;
-            } else if (im.features_bf16) {
+                continue;
+            }
+            ++fresh.images;
+            fresh.rows += im.span_len;
+            if (im.features_bf16) {
                 for (size_t k = 0u; k < elems; ++k) {
                     if (im.features_bf16[k] != mock_feature(marks[i].id, k)) return DS41_ERR_INVALID_ARG;
                 }
@@ -496,7 +497,7 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
                 have_data = false;
             }
         }
-        if (!have_data) return DS41_ERR_IMAGE_DATA;
+        if (!have_data || !fresh.allowed()) return DS41_ERR_IMAGE_DATA;
         for (size_t i = 0u; engine->vision_units.active() && i < num_images; ++i) {
             if (images[i].result == DS41_IMAGE_ENCODED) return DS41_ERR_ADMISSION; // the encoder holds a paused job
         }
